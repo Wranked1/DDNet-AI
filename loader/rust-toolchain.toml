@@ -1,0 +1,5 @@
+# The Rust the loader is built and released with (CI's "Toolchain" step
+# installs exactly this one; the version is in each build record).
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"

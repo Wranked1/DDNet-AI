@@ -37,9 +37,11 @@ for (const [list, name] of init.relations) bot.setRelation(list, name, true);
 const post = (m: FromDummy): void => port.postMessage(m);
 bot.onOutput((line) => post({ t: "out", line }));
 
+bot.onDuo = (m) => post(m);
+
 function status(): DummyStatus {
   const s = bot.status();
-  return { phase: s.phase, frozen: s.frozen, acting: s.acting, mode: s.mode, wb: s.wb ?? null, target: s.targetName, selfId: bot.ownClientId(), wbSide: bot.wbSideHeld(), duelScore: s.panel?.duelScore ?? null, panel: s.panel ?? null, blocks: s.stats.blocks, blockedBy: s.stats.blockedBy, kills: s.stats.kills, deaths: s.stats.deaths, hooks: s.stats.hooksFired };
+  return { phase: s.phase, frozen: s.frozen, acting: s.acting, mode: s.mode, wb: s.wb ?? null, target: s.targetName, selfId: bot.ownClientId(), wbSide: bot.wbSideHeld(), duelScore: s.panel?.duelScore ?? null, panel: s.panel ?? null, walk: s.walk === null || s.walk === undefined ? null : s.walk.slice(0, 160), holdWhy: s.holdWhy ?? null, goresSolve: s.goresSolve === undefined ? null : { state: s.goresSolve.state, done: s.goresSolve.done, total: s.goresSolve.total, ...(s.goresSolve.stuckMs === undefined ? {} : { stuckMs: s.goresSolve.stuckMs }) }, blocks: s.stats.blocks, blockedBy: s.stats.blockedBy, kills: s.stats.kills, deaths: s.stats.deaths, hooks: s.stats.hooksFired };
 }
 
 const statusTimer = setInterval(() => post({ t: "status", status: status() }), 250);
@@ -78,6 +80,13 @@ port.on("message", (m: ToDummy) => {
       return;
     case "partnerSide":
       bot.setPartnerWbSide(m.side, m.fixed);
+      return;
+    case "duoReady":
+    case "duoStart":
+    case "duoAbort":
+    case "duoTeam":
+    case "duoTeamIn":
+      bot.duoFromMate(m);
       return;
     case "stop":
       clearInterval(statusTimer);

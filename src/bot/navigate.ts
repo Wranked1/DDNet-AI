@@ -8,9 +8,9 @@ import { travelField } from "../plan/planner.ts";
 import { findRoute, RouteRunner } from "../plan/route.ts";
 import type { RouteResult } from "../plan/route.ts";
 import { TUNING } from "../core/tuning.ts";
-import type { Crossing, TileBox } from "./crossing.ts";
+import type { Crossing, TileBox, WalkLeg } from "./crossing.ts";
 import { inAnyBox, SwingCrosser } from "./crossing.ts";
-import { PathWalker, prepareSearch } from "../plan/pathfind.ts";
+import { DEFAULT_SEGMENT, PathWalker, grounded, prepareSearch } from "../plan/pathfind.ts";
 import type { PathGoal, PathSearchOpts, SegmentOpts } from "../plan/pathfind.ts";
 import type { SegmentLibrary } from "../plan/segmentLibrary.ts";
 import { autoSpotUse, autoWalkKnown, autoWalkUse, libraryFor, shippedLibraryHas } from "../plan/segmentLibrary.ts";
@@ -46,7 +46,16 @@ const MAX_ROUTE_DROPS = 3;
 
 const MAX_ALTERNATIVE_ROUTES = 4;
 
+const MOVED_NOTE_TICKS = 1500;
+const MOVED_DROP_AFTER = 5;
 const MAX_CROSS_TRIES = 4;
+
+const MAX_LEG_FAILS = 8;
+
+const STARVED_WAIT_MAX_TICKS = 250;
+
+const CAPPED_BACKOFF_TICKS = 50;
+const CAPPED_BACKOFF_DOUBLINGS = 2;
 
 const WALK_ON_ARRIVAL = process.env.WALK_ON !== "0";
 
@@ -90,8 +99,17 @@ function walkCrossing(from: { tx: number; ty: number }): Crossing {
 }
 
 const PREPARE_MAX = 6;
-export function prepareWalks(mapName: string, col: Collision, spots: readonly { tx: number; ty: number }[]): number {
+
+export function prepareWalks(mapName: string, col: Collision, spots: readonly { tx: number; ty: number }[], crossings: readonly Crossing[] = []): number {
   let n = 0;
+  for (const c of crossings) {
+    for (const leg of c.legs ?? []) {
+      if (leg.to === undefined) continue;
+      libraryFor(mapName, col, leg.to.spot);
+      prepareSearch(col, legGoal(leg, leg.to.spot, leg.to.spot));
+      n++;
+    }
+  }
   const seen = new Set<string>();
   for (const s of spots) {
     if (n >= PREPARE_MAX) break;
@@ -104,6 +122,17 @@ export function prepareWalks(mapName: string, col: Collision, spots: readonly { 
     n++;
   }
   return n;
+}
+
+function processCpuMs(): number {
+  const u = process.cpuUsage();
+  return (u.user + u.system) / 1000;
+}
+
+function legGoal(leg: WalkLeg, aim: { tx: number; ty: number }, goal: { tx: number; ty: number }): PathGoal {
+  const to = leg.to;
+  if (to === undefined) return { ...walkerGoal(goal), stop: true };
+  return { zone: to.zone, spots: [aim], stop: false, ...(to.tele === true ? { tele: true } : {}), ...(to.minSpeed !== undefined ? { minSpeed: to.minSpeed } : {}) };
 }
 
 const PLANNED_FREEZE_STEPS = 16;
@@ -316,6 +345,26 @@ export class Navigator {
   private walkerOut = false;
 
   private walkerGaveUp = false;
+
+  private legWalker: PathWalker | null = null;
+  private legIndex = -1;
+  private legFails = 0;
+
+  private legRetries = new Map<number, number>();
+
+  private legsDone = false;
+
+  private legOut = false;
+  private legCapsInRow = 0;
+  private legBackoffUntil = -1;
+  private starvedWaited = 0;
+  private starvedLast = -1;
+  private starvedSaid = false;
+
+  starved = false;
+
+  private movedTo = new Map<string, { n: number; said: number }>();
+  private movedOut: string | null = null;
   private crossTries = 0;
 
   private crossingReach = new Map<Crossing, boolean>();
@@ -412,6 +461,16 @@ export class Navigator {
     return left >= UNREACHABLE ? -1 : left;
   }
 
+  private movedNote(here: string, tick: number): boolean {
+    const e = this.movedTo.get(here) ?? { n: 0, said: -Infinity };
+    this.movedTo.set(here, e);
+    e.n++;
+    const say = tick < e.said || tick - e.said >= MOVED_NOTE_TICKS;
+    if (say) e.said = tick;
+    if (e.n >= MOVED_DROP_AFTER) this.movedOut = here;
+    return say;
+  }
+
   private note(text: string): void {
     this.notes.push(text);
   }
@@ -438,12 +497,25 @@ export class Navigator {
     this.walker = null;
     this.walkerFailed = false;
     this.walkerGaveUp = false;
+    this.legWalker = null;
+    this.legIndex = -1;
+    this.legFails = 0;
+    this.legRetries = new Map();
+    this.legsDone = false;
+    this.legOut = false;
+    this.legCapsInRow = 0;
+    this.legBackoffUntil = -1;
+    this.starvedWaited = 0;
+    this.starvedLast = -1;
+    this.starvedSaid = false;
     this.crossTries = 0;
     this.crossingReach = new Map();
     this.windowBest = Infinity;
     this.windowRef = Infinity;
     this.windowStart = tick;
     this.probeUntil = -1;
+    this.movedTo.clear();
+    this.movedOut = null;
     if (this.index >= this.goals.length) {
 
       this.phaseValue = "blocked";
@@ -475,6 +547,11 @@ export class Navigator {
       this.note("server tick reset in the middle of the path walk; the swing from here");
     }
 
+    if (tickReset && this.legWalker !== null) {
+      this.legWalker = null;
+      this.note("server tick reset in the middle of a leg; the leg again from here");
+    }
+
     if (this.climbStart > tick) this.climbStart = tick;
     if (this.probeUntil > tick + this.probeTicks) this.probeUntil = tick + this.probeTicks;
 
@@ -496,6 +573,28 @@ export class Navigator {
 
         this.runner.respawned();
         this.note(`respawned at ${here}`);
+      } else if (this.legWalker !== null) {
+
+        const legs = this.toCrossing?.legs ?? [];
+        const leg = legs[this.legIndex];
+        const ltx = tileOf(self.pos.x);
+        const lty = tileOf(self.pos.y);
+        if (leg?.to === undefined || !inAnyBox(leg.to.zone, ltx, lty)) {
+
+          const along = (x: number, y: number): number => {
+            let a = -1;
+            for (let i = legs.length - 1; i >= 0 && a < 0; i--) if (inAnyBox(legs[i].from, x, y)) a = i;
+            return leg?.to !== undefined && inAnyBox(leg.to.zone, x, y) ? Math.max(a, this.legIndex + 0.5) : a;
+          };
+          const now = along(ltx, lty);
+          const onWay = now >= 0 && now >= along(tileOf(was.x), tileOf(was.y));
+          this.legWalker = null;
+          if (!onWay) {
+            this.legFails++;
+            this.legIndex = -1;
+          }
+          this.note(`moved to ${here} in the middle of ${leg?.label ?? "a leg"}; going on from here${onWay ? "" : ` (${this.legFails} failed)`}`);
+        }
       } else if (this.crosser !== null || this.walker !== null) {
 
         this.crossTries++;
@@ -510,9 +609,14 @@ export class Navigator {
       } else if (this.runner !== null) {
 
         this.dropRoute(`moved to ${here} off it`);
-        this.note(`something moved us to ${here} (not the doorway we were walking to); planning again from here`);
-      } else {
+        if (this.movedNote(here, tick)) this.note(`something moved us to ${here} (not the doorway we were walking to); planning again from here`);
+      } else if (this.movedNote(here, tick)) {
         this.note(`something moved us to ${here} (not the doorway we were walking to); carrying on`);
+      }
+      if (this.movedOut !== null && this.goal !== null) {
+        const out = this.movedOut;
+        this.nextGoal(`something kept moving us to ${out} (${MOVED_DROP_AFTER} times): giving up on ${this.goal.label}`, tick);
+        return emptyInput();
       }
     }
     if (this.done) return emptyInput();
@@ -526,8 +630,13 @@ export class Navigator {
       this.nextGoal(`route to ${goal.label} broke off: ${this.dropGiveUp}`, tick);
       return emptyInput();
     }
-    if (this.crossTries >= MAX_CROSS_TRIES && this.crosser === null && this.walker === null) {
+    if (this.crossTries >= MAX_CROSS_TRIES && this.crosser === null && this.walker === null && this.legWalker === null) {
       this.nextGoal(`no way through to ${goal.label}: ${this.crossTries} tries failed (the last ended by a death or a move)`, tick);
+      return emptyInput();
+    }
+
+    if (this.toCrossing?.legs !== undefined && this.legWalker === null && this.legFails >= MAX_LEG_FAILS) {
+      this.nextGoal(`no way to ${goal.label} by the path search: ${this.legFails} leg walks failed or died`, tick);
       return emptyInput();
     }
 
@@ -535,6 +644,18 @@ export class Navigator {
     if (crossed !== null) return crossed;
 
     if (this.field === null && self.frozen) return emptyInput();
+
+    if (this.field === null && this.toCrossing === null && !this.legsDone) {
+      const tx = tileOf(self.pos.x);
+      const ty = tileOf(self.pos.y);
+      const way = this.crossings.find((c) => c.legs !== undefined && inAnyBox(c.from, tx, ty) && inAnyBox(c.exit, goal.tx, goal.ty));
+      if (way !== undefined && (Math.abs(tx - goal.tx) > 1 || Math.abs(ty - goal.ty) > 1)) {
+        this.toCrossing = way;
+
+        const first = this.stepCrossing(self, tick, goal);
+        if (first !== null) return first;
+      }
+    }
 
     if (this.field === null) {
       this.field = fieldTo(this.collision, goal.tx, goal.ty);
@@ -810,6 +931,7 @@ export class Navigator {
   private stepCrossing(self: TeeState, tick: number, goal: NavGoal): PlayerInput | null {
     const c = this.toCrossing;
     if (c === null) return null;
+    if (c.legs !== undefined) return this.stepLegs(self, tick, goal, c, c.legs);
     if (this.walker !== null || (this.pathfind !== "off" && this.crosser === null && this.walkerFor(self, goal))) return this.stepWalker(self, tick, goal, c);
 
     if (this.walkOnly.has(c)) {
@@ -857,6 +979,111 @@ export class Navigator {
       this.field = null;
       return emptyInput();
     }
+    this.windowStart = tick;
+    return out;
+  }
+
+  private stepLegs(self: TeeState, tick: number, goal: NavGoal, c: Crossing, legs: readonly WalkLeg[]): PlayerInput | null {
+    const tx = tileOf(self.pos.x);
+    const ty = tileOf(self.pos.y);
+    let at = -1;
+    for (let i = legs.length - 1; i >= 0 && at < 0; i--) if (inAnyBox(legs[i].from, tx, ty)) at = i;
+
+    if (this.legWalker !== null && at >= 0 && at !== this.legIndex) {
+      const cur = legs[this.legIndex];
+      if (cur === undefined || !(inAnyBox(cur.from, tx, ty) || (cur.to !== undefined && inAnyBox(cur.to.zone, tx, ty)))) this.legWalker = null;
+    }
+
+    const still = !self.frozen && grounded(this.collision, self.pos.x, self.pos.y) && Math.abs(self.vel.x) < 1;
+    if (!this.starved) this.starvedSaid = false;
+    const waitStarved = this.starved && still && this.starvedWaited < STARVED_WAIT_MAX_TICKS;
+    if (this.legWalker === null) {
+      this.legOut = false;
+      if (at < 0) {
+
+        if (this.legIndex >= 0) {
+          this.legIndex = -1;
+          this.field = null;
+          this.runner = null;
+          this.note(`off the way of ${c.label} at (${tx},${ty}); planning from here`);
+        }
+        return null;
+      }
+
+      if (!this.killAllowed()) return null;
+      if (self.frozen) return emptyInput();
+      if (waitStarved) {
+        if (this.starvedLast >= 0 && tick > this.starvedLast) this.starvedWaited += Math.min(tick - this.starvedLast, 50);
+        this.starvedLast = tick;
+        if (!this.starvedSaid) {
+          this.starvedSaid = true;
+          this.note(`${c.label}, ${legs[at].label}: the PC is behind; waiting at (${tx},${ty}) before the path search`);
+        }
+        return emptyInput();
+      }
+      if (still && tick < this.legBackoffUntil && tick >= this.legBackoffUntil - CAPPED_BACKOFF_TICKS * 2 ** CAPPED_BACKOFF_DOUBLINGS) return emptyInput();
+
+      if (this.legIndex >= 0 && at < this.legIndex) {
+        this.legFails++;
+        this.note(`${c.label}: back on ${legs[at].label} (${this.legFails} failed)`);
+        if (this.legFails >= MAX_LEG_FAILS) {
+          this.nextGoal(`no way to ${goal.label} by the path search: ${this.legFails} leg walks failed or died`, tick);
+          return emptyInput();
+        }
+      }
+      const leg = legs[at];
+      const to = leg.to;
+      const aims = to === undefined ? [] : [to.spot, ...(to.alt ?? [])];
+      const aim = to === undefined ? { tx: goal.tx, ty: goal.ty } : aims[(this.legRetries.get(at) ?? 0) % aims.length];
+      const library = this.walkerOpts.library !== undefined ? this.walkerOpts.library : this.mapName === undefined ? null : libraryFor(this.mapName, this.collision, aim);
+
+      const planWork = leg.planWork === undefined ? undefined : Math.max(leg.planWork, this.walkerOpts.segment?.planWork ?? DEFAULT_SEGMENT.planWork);
+      const segment = leg.brake === true || planWork !== undefined ? { ...this.walkerOpts.segment, ...(leg.brake === true ? { coast: "brake" as const } : {}), ...(planWork !== undefined ? { planWork } : {}) } : this.walkerOpts.segment;
+
+      const cpuClock = this.legCapsInRow > 0 && still && this.walkerOpts.clock === undefined;
+      this.legWalker = new PathWalker(this.collision, legGoal(leg, aim, goal), { tx, ty }, { ...this.walkerOpts, ...(segment !== undefined ? { segment } : {}), ...(cpuClock ? { clock: processCpuMs } : {}), library });
+      this.legIndex = at;
+      this.runner = null;
+      this.note(`${c.label}, ${leg.label}: the path search walks it from (${tx},${ty})${to === undefined ? "" : ` toward (${aim.tx},${aim.ty})`} (${this.legFails} failed so far)`);
+    }
+    const walker = this.legWalker;
+    const out = walker.step(self, tick, this.lag);
+    if (walker.phase === "arrived") {
+      this.legWalker = null;
+      this.legOut = false;
+      this.legCapsInRow = 0;
+      const last = this.legIndex === legs.length - 1;
+      this.note(`${legs[this.legIndex]?.label ?? "a leg"}: ${walker.reason}${last ? `; on to ${goal.label}` : ""}`);
+      if (!last) return emptyInput();
+      this.legsDone = true;
+      this.toCrossing = null;
+      this.field = null;
+      this.runner = null;
+      this.walkRouted = false;
+      this.windowBest = Infinity;
+      this.windowRef = Infinity;
+      this.windowStart = tick;
+      return WALK_ON_ARRIVAL ? null : emptyInput();
+    }
+    if (walker.phase === "failed") {
+      this.legWalker = null;
+      this.legOut = false;
+      this.legFails++;
+      this.legRetries.set(this.legIndex, (this.legRetries.get(this.legIndex) ?? 0) + 1);
+
+      if (walker.capped) {
+        this.legBackoffUntil = tick + CAPPED_BACKOFF_TICKS * 2 ** Math.min(CAPPED_BACKOFF_DOUBLINGS, this.legCapsInRow);
+        this.legCapsInRow++;
+      } else this.legCapsInRow = 0;
+      if (this.legFails >= MAX_LEG_FAILS) {
+        this.nextGoal(`no way to ${goal.label} by the path search: ${walker.reason}, ${this.legFails} times`, tick);
+        return emptyInput();
+      }
+      this.note(`${legs[this.legIndex]?.label ?? "a leg"}: ${walker.reason}; again from here`);
+      return emptyInput();
+    }
+
+    this.legOut = walker.onPlan && !inAnyBox(legs[this.legIndex]?.from ?? [], tx, ty);
     this.windowStart = tick;
     return out;
   }
@@ -999,8 +1226,12 @@ export class Navigator {
       let reach = this.crossingReach.get(c);
       if (reach === undefined) {
         const far = c.hallTile ?? c.exitTile;
-        const on = this.routeOf({ x: centreOf(far.tx), y: centreOf(far.ty) }, { x: centreOf(goal.tx), y: centreOf(goal.ty) }, { nearTiles: 2, throughFreeze: this.throughFreeze });
-        reach = on !== null;
+
+        if (c.legs !== undefined) reach = inAnyBox(c.exit, goal.tx, goal.ty);
+        else {
+          const on = this.routeOf({ x: centreOf(far.tx), y: centreOf(far.ty) }, { x: centreOf(goal.tx), y: centreOf(goal.ty) }, { nearTiles: 2, throughFreeze: this.throughFreeze });
+          reach = on !== null;
+        }
         this.crossingReach.set(c, reach);
       }
       if (!reach) continue;
@@ -1047,6 +1278,15 @@ export class Navigator {
     if (this.walker !== null) this.walkerFailed = true;
     this.walker = null;
 
+    if (this.legWalker !== null || (this.toCrossing?.legs !== undefined && !this.legsDone)) {
+      this.legFails++;
+
+      this.legIndex = -1;
+    }
+    this.legWalker = null;
+    this.legOut = false;
+    this.legsDone = false;
+
     if (this.runner?.awaitingKill === true) this.runner.respawned();
     else if (this.runner !== null) this.dropRoute("died on it");
     this.climbAnchor = null;
@@ -1073,22 +1313,23 @@ export class Navigator {
   }
 
   get crossing(): boolean {
-    return this.crosser !== null || this.walker !== null;
+    return this.crosser !== null || this.walker !== null || this.legWalker !== null;
   }
 
   get walkerActive(): boolean {
-    return this.walker !== null;
+    return this.walker !== null || this.legWalker !== null;
   }
 
   get walkerOnPlan(): boolean {
-    return this.walker !== null && this.walker.onPlan;
+    return (this.walker !== null && this.walker.onPlan) || (this.legWalker !== null && this.legWalker.onPlan);
   }
 
   get crossingState(): { crossing: Crossing; thrown: boolean } | null {
     const c = this.toCrossing;
     if (c === null) return null;
     const x = this.crosser;
-    return { crossing: c, thrown: (x !== null && x.thrown) || (this.walker !== null && this.walkerOut) };
+
+    return { crossing: c, thrown: (x !== null && x.thrown) || (this.walker !== null && this.walkerOut) || (this.legWalker !== null && this.legOut) };
   }
 
   get crossFails(): number {

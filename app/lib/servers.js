@@ -1,5 +1,7 @@
 "use strict";
 
+const { heldRow } = require("./heldHosts.js");
+
 const MASTERS = [
   "https://master1.ddnet.org/ddnet/15/servers.json",
   "https://master2.ddnet.org/ddnet/15/servers.json",
@@ -37,6 +39,7 @@ function parseServerList(json) {
     const address = pickAddress(s.addresses);
     if (address === null || seen.has(address)) continue;
     const info = s.info !== null && typeof s.info === "object" ? s.info : {};
+    if (heldRow({ address, name: str(info.name) })) continue;
     const clients = Array.isArray(info.clients) ? info.clients.filter((c) => c !== null && typeof c === "object") : [];
     seen.add(address);
     rows.push({

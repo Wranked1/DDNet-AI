@@ -1,4 +1,5 @@
 import type { Collision } from "../core/collision.ts";
+import { freezeTicksOf } from "../core/collision.ts";
 import type { Vec2 } from "../core/vmath.ts";
 import type { PlayerInput, TeeState } from "../core/types.ts";
 import { emptyInput } from "../core/types.ts";
@@ -123,6 +124,12 @@ export function raceHit(col: Collision, prev: Vec2, pos: Vec2): RaceHit {
   return out;
 }
 
+export function parseFinishLine(message: string): { name: string; ticks: number } | null {
+  const m = /^(.+?) finished in: (?:(\d+) minute\(s\) )?\s*(\d+(?:\.\d+)?) second\(s\)/u.exec(message);
+  if (m === null) return null;
+  return { name: m[1], ticks: Math.round(Number(m[2] ?? 0) * 3000 + Number(m[3]) * 50) };
+}
+
 export class RaceClock {
   state: "none" | "started" | "finished" = "none";
   startTick = -1;
@@ -132,7 +139,7 @@ export class RaceClock {
   observe(col: Collision, prev: Vec2, pos: Vec2, tick: number): "start" | "finish" | null {
     const h = raceHit(col, prev, pos);
     let what: "start" | "finish" | null = null;
-    if (h.start) {
+    if (h.start && (col.svTeam !== 3 || this.state === "none")) {
       this.state = "started";
       this.startTick = tick;
       this.time = -1;
@@ -185,6 +192,8 @@ export type RaceDriverOpts = {
 
   trace?: (msg: string) => void;
 };
+
+export const FROZEN_KILL_MARGIN_TICKS = 50;
 
 export const RACE_DEFAULTS: RaceDriverOpts = {
   legTiles: 32,
@@ -289,7 +298,7 @@ export class RaceDriver {
   constructor(col: Collision, opts: Partial<RaceDriverOpts> = {}) {
     this.col = col;
     this.lines = raceLines(col);
-    this.o = { ...RACE_DEFAULTS, ...opts, segment: { ...RACE_DEFAULTS.segment, ...opts.segment } };
+    this.o = { ...RACE_DEFAULTS, frozenKillTicks: freezeTicksOf(col) + FROZEN_KILL_MARGIN_TICKS, ...opts, segment: { ...RACE_DEFAULTS.segment, ...opts.segment } };
     this.now = opts.now ?? (() => performance.now());
   }
 

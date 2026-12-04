@@ -7,6 +7,9 @@ const net = require("node:net");
 
 const { RestartPolicy, LineSplitter } = require("./supervisor.js");
 const { botArgs, parseControlLine, stripAnsi } = require("./runtime.js");
+const { randomBytes } = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
 
 function portFree(port) {
   return new Promise((resolve) => {
@@ -91,12 +94,14 @@ function killTree(child) {
 }
 
 class BotSupervisor extends EventEmitter {
-  constructor({ root, runtime, preferredPort = 7777, offline = false, readyTimeoutMs = 90_000 }) {
+  constructor({ root, runtime, preferredPort = 7777, offline = false, readyTimeoutMs = 90_000, extra = [] }) {
     super();
     this.root = root;
     this.runtime = runtime;
     this.preferredPort = preferredPort;
     this.offline = offline;
+
+    this.extra = Array.isArray(extra) ? extra.filter((e) => typeof e === "string") : [];
     this.readyTimeoutMs = readyTimeoutMs;
     this.policy = new RestartPolicy();
     this.child = null;
@@ -132,12 +137,20 @@ class BotSupervisor extends EventEmitter {
     }
     this.forceFreePort = false;
     if (this.state === "stopped") return;
-    const args = [...this.runtime.prefixArgs, ...botArgs({ port: this.port, offline: this.offline })];
+    const args = [...this.runtime.prefixArgs, ...botArgs({ port: this.port, offline: this.offline, extra: this.extra })];
+
+    let knows = false;
+    try {
+      knows = fs.readFileSync(path.join(this.root, "start.mjs"), "utf8").includes("DDNET_AI_CONTROL_NONCE");
+    } catch {
+      knows = false;
+    }
+    const nonce = knows ? randomBytes(16).toString("hex") : "";
     let child;
     try {
       child = spawn(this.runtime.command, args, {
         cwd: this.root,
-        env: this.runtime.env,
+        env: knows ? { ...this.runtime.env, DDNET_AI_CONTROL_NONCE: nonce } : this.runtime.env,
 
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
@@ -159,10 +172,10 @@ class BotSupervisor extends EventEmitter {
     this.emit("spawn", { pid: child.pid, port: this.port, args });
     const onLine = (stream) => (raw) => {
       const text = stripAnsi(raw);
-      const ctl = parseControlLine(text);
+      const ctl = parseControlLine(text, nonce);
       if (ctl !== null) this.onControl(ctl, stream);
 
-      if (!text.startsWith("WEBUI_") && !text.startsWith("UPDATE_APPLIED ") && text !== "SERVER_SWITCH") this.emit("line", { stream, text });
+      if (ctl === null) this.emit("line", { stream, text });
     };
     const out = new LineSplitter(onLine("out"));
     const errs = new LineSplitter(onLine("err"));
@@ -208,6 +221,11 @@ class BotSupervisor extends EventEmitter {
     } else if (ctl.kind === "switch") {
 
       this.planned = true;
+    } else if (ctl.kind === "restart") {
+
+      if (this.planned) return;
+      this.planned = true;
+      this.emit("line", { stream: "app", text: "бот перезапускается по команде !restart" });
     } else if (ctl.kind === "updated") {
 
       if (this.updated) return;

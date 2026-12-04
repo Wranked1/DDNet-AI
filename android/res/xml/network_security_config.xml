@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Plain http to the bot's own page on the phone, and nowhere else: everything else the app opens is https. 127.0.0.1 only:
+     "localhost" may lead to [::1], where another app can listen on the bot's port (src/bot/pageKey.ts). -->
+<network-security-config>
+  <domain-config cleartextTrafficPermitted="true">
+    <domain includeSubdomains="false">127.0.0.1</domain>
+  </domain-config>
+</network-security-config>

@@ -93,7 +93,7 @@ function botArgs({ port, offline = false, extra = [] }) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("bad port");
   const args = ["start.mjs", "--no-open", "--no-console", "--ready-line", "--web-port", String(port)];
 
-  if (offline) args.push("--server", "127.0.0.1:1", "--no-update");
+  if (offline) args.push("--server", "127.0.0.1:1", "--no-update", "--no-telemetry");
   for (const e of extra) if (typeof e === "string") args.push(e);
   return args;
 }
@@ -103,18 +103,31 @@ function stripAnsi(s) {
   return String(s).replace(ANSI_RE, "");
 }
 
-function parseControlLine(line) {
-  const t = stripAnsi(line).trim();
+const NONCE_KINDS = /^(WEBUI_READY|WEBUI_FAIL|UPDATE_APPLIED|SERVER_SWITCH|RESTART) (\S+)(?: (.*))?$/;
+
+function parseControlLine(line, nonce) {
+  let t = stripAnsi(line).trim();
+  const strict = typeof nonce === "string" && nonce !== "";
+  if (strict) {
+    const n = NONCE_KINDS.exec(t);
+    if (n === null || n[2] !== nonce) return null;
+    t = n[3] === undefined ? n[1] : `${n[1]} ${n[3]}`;
+  }
   let m = /^WEBUI_READY (\d{1,5})$/.exec(t);
   if (m !== null) return { kind: "ready", port: Number(m[1]) };
 
-  m = /^\u25b8 http:\/\/localhost:(\d{1,5})(?:\s|$)/.exec(t);
-  if (m !== null) return { kind: "ready", port: Number(m[1]) };
+  if (!strict) {
+    m = /^\u25b8 http:\/\/localhost:(\d{1,5})(?:\s|$)/.exec(t);
+    if (m !== null) return { kind: "ready", port: Number(m[1]) };
+  }
   if (t === "SERVER_SWITCH") return { kind: "switch" };
-  m = /^WEBUI_FAIL (.*)$/.exec(t);
-  if (m !== null) return { kind: "fail", reason: m[1] };
 
-  m = /^UPDATE_APPLIED ([0-9a-f]{7,40})$/.exec(t) ?? /^(?:обновление: обновлено до|update: updated to) ([0-9a-f]{7,40}), (?:перезапускаюсь|restarting)$/.exec(t);
+  if (strict && t === "RESTART") return { kind: "restart" };
+  m = /^WEBUI_FAIL(?: (.*))?$/.exec(t);
+  if (m !== null) return { kind: "fail", reason: m[1] ?? "" };
+
+  m = /^UPDATE_APPLIED ([0-9a-f]{7,40})$/.exec(t);
+  if (m === null && !strict) m = /^(?:обновление: обновлено до|update: updated to) ([0-9a-f]{7,40}), (?:перезапускаюсь|restarting)$/.exec(t);
   if (m !== null) return { kind: "updated", sha: m[1] };
   return null;
 }

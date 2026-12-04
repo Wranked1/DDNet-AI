@@ -1,0 +1,9 @@
+sources 1635005409588736befa9354b0ea3a786baf590ae67383e6a40436fb26db1149
+wasm 5b0448831e8cdd33af1091778dedf6ca63bf8b03e7c5d72b7e9ab180e264968a
+rustc rustc 1.100.0-nightly (f248f4038 2026-09-05)
+rustc binary: rustc
+rustc commit-hash: f248f4038796913873f11ca65b1b901e311c8dae
+rustc commit-date: 2026-09-05
+rustc host: aarch64-unknown-linux-gnu
+rustc release: 1.100.0-nightly
+rustc LLVM version: 23.1.1

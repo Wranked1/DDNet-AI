@@ -55,6 +55,21 @@ export type Crossing = {
   wall?: WallRoute;
 
   noRoute?: readonly TileBox[];
+
+  legs?: readonly WalkLeg[];
+
+  needs?: readonly { label: string; box: TileBox; tile: number }[];
+};
+
+export type WalkLeg = {
+  label: string;
+  from: readonly TileBox[];
+
+  brake?: true;
+
+  planWork?: number;
+
+  to?: { zone: readonly TileBox[]; spot: { tx: number; ty: number }; alt?: readonly { tx: number; ty: number }[]; tele?: boolean; minSpeed?: { dx: number; dy: number; v: number } };
 };
 
 export type WallRoute = {
@@ -80,6 +95,13 @@ function shiftWall(w: WallRoute, dx: number, dy: number): WallRoute {
   };
 }
 
+function shiftLeg(l: WalkLeg, dx: number, dy: number): WalkLeg {
+  const from = l.from.map((b) => shiftBox(b, dx, dy));
+  if (l.to === undefined) return { ...l, from };
+  const shiftTile = (p: { tx: number; ty: number }): { tx: number; ty: number } => ({ tx: p.tx + dx, ty: p.ty + dy });
+  return { ...l, from, to: { ...l.to, zone: l.to.zone.map((b) => shiftBox(b, dx, dy)), spot: shiftTile(l.to.spot), ...(l.to.alt !== undefined ? { alt: l.to.alt.map(shiftTile) } : {}) } };
+}
+
 export function shiftCrossing(c: Crossing, dx: number, dy: number): Crossing {
   return {
     ...c,
@@ -95,6 +117,8 @@ export function shiftCrossing(c: Crossing, dx: number, dy: number): Crossing {
     ...(c.wall !== undefined ? { wall: shiftWall(c.wall, dx, dy) } : {}),
     ...(c.noRoute !== undefined ? { noRoute: c.noRoute.map((b) => shiftBox(b, dx, dy)) } : {}),
     ...(c.jumpOff !== undefined ? { jumpOff: c.jumpOff.map((b) => shiftBox(b, dx, dy)) } : {}),
+    ...(c.legs !== undefined ? { legs: c.legs.map((l) => shiftLeg(l, dx, dy)) } : {}),
+    ...(c.needs !== undefined ? { needs: c.needs.map((n) => ({ ...n, box: shiftBox(n.box, dx, dy) })) } : {}),
   };
 }
 

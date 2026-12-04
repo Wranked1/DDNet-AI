@@ -1,0 +1,16 @@
+[package]
+name = "ddsim"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "The duo solver's physics hot path (src/core, float physics) ported to Rust for WebAssembly, byte-exact with the TypeScript core."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false

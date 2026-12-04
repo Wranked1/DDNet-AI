@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ru" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+<meta name="color-scheme" content="light dark">
+<title>DDNet AI</title>
+<!-- The window's own look: shared/ is a copy of app/ui/shell.css, its fonts and icons (tools/sync-ui.mjs). -->
+<link rel="stylesheet" href="shared/ui/shell.css">
+<link rel="stylesheet" href="loader.css">
+<script src="theme.js"></script>
+<script src="loader.js" defer></script>
+</head>
+<body>
+<!-- Attribution notice required by NOTICE (GPLv3 section 7(b) additional terms): keep it in modified versions. -->
+<div class="wm" aria-hidden="true"></div>
+<header id="titlebar" data-tauri-drag-region="deep">
+  <div class="tb-brand">
+    <img src="shared/icons/app-32.png" alt="" class="logo" draggable="false">
+    <span class="app-name" id="app-name">DDNet AI</span>
+    <span class="tb-sub" data-t="installer">установщик</span>
+    <!-- Attribution notice required by NOTICE (GPLv3 section 7(b) additional terms): keep it in modified versions. -->
+    <button class="tb-link" type="button" data-link="telegram" data-tt="tip_tg" aria-label="Telegram"><i class="ic ic-send"></i></button>
+    <button class="tb-link" type="button" data-link="github" data-tt="tip_gh" aria-label="GitHub"><i class="ic ic-github"></i></button>
+  </div>
+  <div class="tb-drag"></div>
+  <div class="tb-win">
+    <button class="wbtn" id="w-min" type="button" data-tt="minimize"><i class="ic ic-minus"></i></button>
+    <button class="wbtn close" id="w-close" type="button" data-tt="close"><i class="ic ic-x"></i></button>
+  </div>
+</header>
+
+<main class="ld">
+  <section class="ld-hero">
+    <img src="shared/icons/app-128.png" alt="" class="ld-tee" id="tee" draggable="false">
+    <div class="ld-hero-t">
+      <h1 class="title" data-t="title">Установка DDNet AI</h1>
+      <p class="ld-sub" data-t="sub">Скачает последний релиз с GitHub, проверит его и запустит бота. Дальше бот обновляется сам.</p>
+    </div>
+  </section>
+
+  <section class="card ld-card">
+    <div class="srow">
+      <span class="k" data-t="k_version">Версия</span>
+      <span class="grow ld-ver"><b class="mono" id="v-tag">…</b><span class="ld-meta" id="v-meta"></span></span>
+    </div>
+    <div class="srow top">
+      <span class="k" data-t="k_news">Что нового</span>
+      <span class="grow"><span class="ld-notes" id="v-notes"></span></span>
+    </div>
+    <div class="srow">
+      <span class="k" data-t="k_folder">Папка</span>
+      <span class="grow ld-dir"><span class="mono" id="v-dir"></span><button class="btn" id="b-dir" type="button"><i class="ic ic-folder-open"></i><span data-t="change">Изменить</span></button></span>
+    </div>
+    <div class="srow">
+      <span class="k" data-t="k_shortcut">Ярлык</span>
+      <span class="grow ld-swrow">
+        <button class="sw on" id="sw-desktop" type="button" role="switch" aria-checked="true" aria-labelledby="sw-desktop-l"></button>
+        <span class="ld-swtext"><span id="sw-desktop-l" data-t="desktop">На рабочем столе</span><small data-t="startmenu">в меню «Пуск» он будет всегда</small></span>
+      </span>
+    </div>
+  </section>
+
+  <section class="ld-prog" id="prog" aria-live="polite">
+    <div class="ld-bar" id="bar-wrap"><i id="bar"></i></div>
+    <div class="ld-stat"><span id="st-text"></span><span class="mono" id="st-num"></span></div>
+  </section>
+
+  <div class="err ld-err" id="err" role="alert" hidden></div>
+
+  <button class="play" id="go" type="button" disabled><i class="ic ic-loader-circle spin" id="go-ic"></i><span id="go-lbl">ПРОВЕРЯЮ…</span></button>
+  <div class="play-note" id="note"></div>
+</main>
+
+<!-- Attribution notice required by NOTICE (GPLv3 section 7(b) additional terms): keep it in modified versions. -->
+<footer class="ld-foot">
+  <span data-t="by">DDNet AI by Wranked1. Официально только здесь:</span> <button class="ld-link" type="button" data-link="github">github.com/Wranked1/DDNet-AI</button> · <button class="ld-link" type="button" data-link="telegram">t.me/aiddnet</button>
+</footer>
+
+<div class="confirm" id="confirm" hidden>
+  <div class="confirm-card" role="dialog" aria-modal="true" aria-labelledby="confirm-t">
+    <p class="confirm-t" id="confirm-t" data-t="confirm_t">Остановить установку и закрыть?</p>
+    <p class="ld-confirm-s" data-t="confirm_s">Скачанное останется: в следующий раз установка продолжится с того же места.</p>
+    <div class="confirm-btns">
+      <button class="btn" id="confirm-no" type="button" data-t="confirm_no">Продолжить</button>
+      <button class="btn primary" id="confirm-yes" type="button" data-t="confirm_yes">Закрыть</button>
+    </div>
+  </div>
+</div>
+</body>
+</html>

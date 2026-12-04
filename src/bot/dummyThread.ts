@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 import type { BotConfig, BotLine, BotStatus } from "./bot.ts";
 import { safeSkinName } from "./webAssets.ts";
+import type { DuoMsg } from "../plan/duoDriver.ts";
 import { t } from "../i18n.ts";
 
 const DUMMY_CLAN_BYTES = 11;
@@ -16,6 +17,10 @@ export type DummyStatus = {
   selfId: number;
 
   wbSide?: { side: "left" | "right"; fixed: boolean } | null;
+
+  walk?: string | null;
+  holdWhy?: "build" | "mate" | null;
+  goresSolve?: { state: string; done: number; total: number; stuckMs?: number } | null;
 
   duelScore: { name: string; ours: number; theirs: number } | null;
 
@@ -40,6 +45,10 @@ export function dummyStatusView(name: string, d: DummyStatus) {
     id: d.selfId,
     duelScore: d.duelScore,
     panel: d.panel,
+
+    walk: d.walk ?? null,
+    holdWhy: d.holdWhy ?? null,
+    goresSolve: d.goresSolve ?? null,
     blocks: d.blocks,
     blockedBy: d.blockedBy,
     kills: d.kills,
@@ -71,14 +80,18 @@ export type ToDummy =
   | { t: "console"; id: number; line: string }
   | { t: "relation"; list: List; name: string; on: boolean }
   | { t: "partner"; id: number | null }
-  | { t: "partnerSide"; side: "left" | "right" | null; fixed: boolean };
+  | { t: "partnerSide"; side: "left" | "right" | null; fixed: boolean }
+
+  | DuoMsg;
 
 export type FromDummy =
   | { t: "out"; line: BotLine }
   | { t: "status"; status: DummyStatus }
 
   | { t: "reply"; id: number; text: string; pinned?: string | null }
-  | { t: "stopped" };
+  | { t: "stopped" }
+
+  | DuoMsg;
 
 export function shareableLists(info: Partial<Record<List, string[]>>, exclude: string[]): Map<string, [List, string]> {
   const out = new Map<string, [List, string]>();
@@ -112,6 +125,42 @@ export function routeTarget(line: string, own: (line: string) => string, second:
   return second.setTarget(route.arg, firstHolds()).then((r) => `${reply}\n${secondName}: ${r}`);
 }
 
+export function ddraceOptOutOf(line: string): boolean | null {
+  const m = /^\s*[!?]?(style|mode)\s+(\S+)\s*$/i.exec(line);
+  if (m === null) return null;
+  const word = m[2].toLowerCase();
+  if (word === "ddrace") return false;
+  if (m[1].toLowerCase() === "mode" && word === "hold") return null;
+  return true;
+}
+
+export class DdraceReask {
+  optedOut = false;
+  private askedAt = 0;
+
+  firstChanged(): void {
+    this.optedOut = false;
+  }
+
+  ownerLine(line: string, reply: string, ddraceNow: boolean): string | null {
+    const off = ddraceOptOutOf(line);
+    if (off === null) return null;
+    if (!off) {
+      this.optedOut = false;
+      return null;
+    }
+    if (reply.startsWith("!")) return null;
+    this.optedOut = true;
+    return ddraceNow ? t("второй бот не вернётся в ddrace сам, пока стиль первого бота не изменится (или пока ты не включишь ddrace и на нём)") : null;
+  }
+
+  due(ds: { phase: string; panel?: { ddrace?: boolean } | null }, firstActive: boolean, firstOwnId: number, now: number): boolean {
+    if (this.optedOut || ds.phase !== "online" || ds.panel?.ddrace === true || !firstActive || firstOwnId < 0 || now - this.askedAt < 5000) return false;
+    this.askedAt = now;
+    return true;
+  }
+}
+
 const REPLY_TIMEOUT_MS = 5000;
 const STOP_TIMEOUT_MS = 5000;
 
@@ -141,6 +190,7 @@ export class DummyThread {
   private readonly init: DummyInit;
   private sink: ((line: BotLine) => void) | null = null;
   private statusSink: ((s: DummyStatus) => void) | null = null;
+  private duoSink: ((m: DuoMsg) => void) | null = null;
   private last: DummyStatus = { phase: "offline", frozen: false, acting: false, mode: "passive", wb: null, target: null, selfId: -1, duelScore: null, panel: null, blocks: 0, blockedBy: 0, kills: 0, deaths: 0, hooks: 0 };
   private nextId = 1;
 
@@ -221,6 +271,13 @@ export class DummyThread {
       case "stopped":
         this.onStopped?.();
         return;
+      case "duoReady":
+      case "duoStart":
+      case "duoAbort":
+      case "duoTeam":
+      case "duoTeamIn":
+        this.duoSink?.(m);
+        return;
     }
   }
 
@@ -234,6 +291,14 @@ export class DummyThread {
 
   onOutput(sink: ((line: BotLine) => void) | null): void {
     this.sink = sink;
+  }
+
+  onDuo(sink: ((m: DuoMsg) => void) | null): void {
+    this.duoSink = sink;
+  }
+
+  sendDuo(m: DuoMsg): void {
+    this.send(m);
   }
 
   status(): DummyStatus {
@@ -300,7 +365,7 @@ export class DummyThread {
 
   setTestFeature(name: string, on: boolean): void {
     const key =
-      name === "edgeskip" ? "edgeSkip" : name === "keepside" ? "keepSide" : name === "hallgate" ? "hallRopeGate" : name === "weakwarm" ? "weakWarmShift" : name === "adaptive" ? "adaptiveSearch" : name === "wbretry" ? "wbSideRetry" : name === "lagparity" ? "lagParity" : name === "inputclock" ? "inputClock" : name === "mapbest" ? "mapBest" : name === "duocoop" ? "duoCoop" : name === "gores" ? "gores" : name === "announce" ? "announce" : null;
+      name === "edgeskip" ? "edgeSkip" : name === "keepside" ? "keepSide" : name === "hallgate" ? "hallRopeGate" : name === "weakwarm" ? "weakWarmShift" : name === "adaptive" ? "adaptiveSearch" : name === "wbretry" ? "wbSideRetry" : name === "lagparity" ? "lagParity" : name === "inputclock" ? "inputClock" : name === "mapbest" ? "mapBest" : name === "duocoop" ? "duoCoop" : name === "gores" ? "gores" : name === "ddrace" ? "ddrace" : name === "announce" ? "announce" : null;
     if (key === null) return;
     this.init.cfg = { ...this.init.cfg, [key]: on };
     void this.handleConsole(`!${name} ${on ? "on" : "off"}`);

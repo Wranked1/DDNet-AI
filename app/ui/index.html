@@ -5,6 +5,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-src http://127.0.0.1:*; connect-src 'self'; font-src 'self' http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>DDNet AI</title>
 <script src="i18n.js"></script>
+<script src="adcard.js"></script>
 <script src="logic.js"></script>
 <script src="tee.js"></script>
 <script src="theme.js"></script>
@@ -62,6 +63,22 @@
           <div class="play-note" id="play-note"></div>
         </section>
         <section class="side">
+
+          <div class="ad-banner own" id="ad-banner">
+            <div class="ad-tag"><span class="ad-mark">Реклама</span><span class="ad-who" id="ad-who"></span></div>
+            <div class="ad-own" id="ad-own">
+              <p class="ad-own-t">Здесь может быть ваша реклама</p>
+              <p class="ad-own-s">Её видят игроки на главном экране DDNet AI</p>
+              <ul class="ad-own-l">
+                <li><i class="ic ic-check"></i><span>Четыре вида карточки, картинка и до трёх кнопок</span></li>
+                <li><i class="ic ic-check"></i><span>Метка «Реклама» и erid, как требует закон</span></li>
+                <li><i class="ic ic-check"></i><span>Цены, примеры и свободные даты: в ТГК</span></li>
+              </ul>
+              <div class="ad-own-b"><a class="btn primary" href="https://t.me/aiddnet" target="_blank" rel="noopener"><i class="ic ic-send"></i>Купить рекламу</a><a class="ad-own-link" href="https://t.me/aiddnet" target="_blank" rel="noopener">в ТГК t.me/aiddnet</a></div>
+            </div>
+            <div class="ad-body" id="ad-body" hidden></div>
+            <a class="ad-tg" id="ad-tg" href="https://t.me/aiddnet" target="_blank" rel="noopener" hidden><i class="ic ic-send"></i><span>Реклама здесь: купить в ТГК</span><b>t.me/aiddnet</b></a>
+          </div>
           <div>
             <p class="h">Включено</p>
             <div class="list" id="sw-home"></div>
@@ -216,6 +233,12 @@
             <div class="card">
               <div class="list in-card" id="sw-set"></div>
             </div>
+            <h3 class="title2">Режимы игры</h3>
+            <div class="card">
+              <div class="srow wide"><div class="grow"><b>Режим «Горес»</b><small>Бот заранее решает маршрут gores-карты в фоновом потоке, хранит его на диске, может взять готовый маршрут из общей базы проекта и проходит от старта до финиша. Выбирается кнопкой режима или !style gores. Включено по умолчанию; «!gores off» выключает.</small></div><button class="sw" type="button" id="f-gores" role="switch" aria-checked="false"></button></div>
+              <div class="srow wide"><div class="grow"><b>Соло-рейс</b><small>Один бот проходит рейс-карту от старта до финиша: кнопка «Рейс» или !style ddrace. Готовые маршруты: Verification 3.3, Verification 2, Buckle Up, Old Style, Cavity, Flappy Bird, Fly to the Legends 2, Fly out of hell; на других картах бот ищет маршрут сам (пока ищет, бегает найденную часть) и сложные карты часто не проходит до конца. Включено по умолчанию; «!solorace off» выключает.</small></div><button class="sw" type="button" id="f-soloRace" role="switch" aria-checked="false"></button></div>
+              <div class="srow wide"><div class="grow"><b>Рейс с дамми (бета)</b><small>Бот и второй бот проходят командную карту вдвоём: кнопка «Рейс с дамми» на карте с готовым маршрутом на двоих (Apex, Catharsis), когда второй бот включён. С выключенным соло-рейсом бот ищет маршрут на двоих и на других картах и может не найти. Включено по умолчанию; «!ddrace off» выключает.</small></div><button class="sw" type="button" id="f-ddrace" role="switch" aria-checked="false"></button></div>
+            </div>
             <h3 class="title2">Тестовые функции</h3>
             <p class="note sub2">Проверены меньше, чем то, что включено по умолчанию. Дуэль и пробные настройки планировщика, пока бот играет: «В игре».</p>
             <div class="card">
@@ -227,7 +250,6 @@
               <div class="srow wide"><div class="grow"><b>Ответ на хук в зале ВБ</b><small>Пока на боте чужой хук, он проверяет ход на молот и отпущенный хук, как в дуэли.</small></div><button class="sw" type="button" id="f-hallRopeGate" role="switch" aria-checked="false"></button></div>
               <div class="srow wide"><div class="grow"><b>Пинг по своему хуку</b><small>Бот измеряет свою задержку и по броскам хука, а не только по ударам молотом: нечётный пинг не читается на тик меньше.</small></div><button class="sw" type="button" id="f-lagParity" role="switch" aria-checked="false"></button></div>
               <div class="srow wide"><div class="grow"><b>Пинг по ответам сервера</b><small>Бот узнаёт задержку каждого своего решения из ответов сервера на его вводы: на какой тик сервер взял ввод. Без ударов и хуков.</small></div><button class="sw" type="button" id="f-inputClock" role="switch" aria-checked="false"></button></div>
-              <div class="srow wide"><div class="grow"><b>Горес (тест): проходить gores-карту от старта до финиша</b><small>Бот заранее решает маршрут gores-карты в фоновом потоке, хранит его на диске и проходит по нему. Включается стилем «gores» (!style gores).</small></div><button class="sw" type="button" id="f-gores" role="switch" aria-checked="false"></button></div>
               <div class="srow top" id="f-brains-row"><span class="k">Чем играть</span>
                 <div class="brains" id="f-brains">
                   <label class="brain"><input type="radio" name="brain" value="planner"><b>Планировщик</b><small>Просчёт на полсекунды вперёд в настоящей физике. Самый сильный, по умолчанию.</small></label>
@@ -243,7 +265,7 @@
             </div>
             <h3 class="title2">Сообщения игрокам</h3>
             <div class="card">
-              <div class="srow wide"><div class="grow"><b>Сообщать игрокам, где скачать бота (раз в 3 минуты, каждому один раз)</b><small>Раз в 3 минуты бот пишет в личку одному игроку, что он бот и где его скачать; кто ответил «stop», больше ничего не получит. Включено по умолчанию.</small></div><button class="sw" type="button" id="f-announce" role="switch" aria-checked="false"></button></div>
+              <div class="srow wide"><div class="grow"><b>Сообщать игрокам, где скачать бота (раз в минуту, каждому один раз)</b><small>Раз в минуту бот пишет в личку одному игроку, что он бот и где его скачать; кто ответил «stop», больше ничего не получит. Когда писать в личку некому, раз в 3 минуты пишет то же в общий чат (после «stop» или «спам» в ответ молчит 10 минут). Включено по умолчанию.</small></div><button class="sw" type="button" id="f-announce" role="switch" aria-checked="false"></button></div>
             </div>
             <div class="card">
               <button class="item" type="button" id="st-restart"><i class="ic ic-rotate-cw"></i><span>Перезапустить бота<small>Если завис или после правки файлов</small></span></button>
@@ -281,6 +303,11 @@
           <section class="pane" id="sec-about" data-pane="about" hidden>
             <h2 class="title">О программе</h2>
             <div class="card"><div class="about" id="st-about"></div></div>
+
+            <div class="card">
+              <div class="srow wide"><div class="grow"><b>Анонимная статистика для автора</b><small id="st-tel-sub">Включено по умолчанию.</small></div><button class="sw" type="button" id="f-telemetry" role="switch" aria-checked="false"></button></div>
+              <div class="srow wide"><div class="grow"><b>ID установки</b><small class="mono" id="st-tel-id"></small></div><button class="btn" type="button" id="st-tel-newid">Новый ID</button></div>
+            </div>
             <div class="card">
               <button class="item" type="button" id="st-archive"><i class="ic ic-archive"></i><span>Собрать отчёт об ошибке<small>Записи, A/B, память, лог и демки в один zip на рабочий стол</small></span></button>
               <button class="item" type="button" id="st-export"><i class="ic ic-archive"></i><span>Сохранить настройки в файл<small>settings.json без паролей и ключей</small></span></button>

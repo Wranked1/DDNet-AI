@@ -71,6 +71,36 @@ export function closestPointOnLineOrNull(lineA: Vec2, lineB: Vec2, targetPoint: 
   return null;
 }
 
+export function vlength32(x: number, y: number): number {
+  const f = Math.fround;
+  return f(Math.sqrt(f(f(x * x) + f(y * y))));
+}
+
+export function normalize32(x: number, y: number): Vec2 {
+  const f = Math.fround;
+  const fx = f(x);
+  const fy = f(y);
+  const divisor = vlength32(fx, fy);
+  if (divisor === 0) return { x: 0, y: 0 };
+  const l = f(1.0 / divisor);
+  return { x: f(fx * l), y: f(fy * l) };
+}
+
+export function closestPointOnLineOrNull32(lineA: Vec2, lineB: Vec2, targetPoint: Vec2): Vec2 | null {
+  const f = Math.fround;
+  const ax = f(lineA.x);
+  const ay = f(lineA.y);
+  const abx = f(f(lineB.x) - ax);
+  const aby = f(f(lineB.y) - ay);
+  const squaredMagnitude = f(f(abx * abx) + f(aby * aby));
+  if (!(squaredMagnitude > 0)) return null;
+  const apx = f(f(targetPoint.x) - ax);
+  const apy = f(f(targetPoint.y) - ay);
+  const t = f(f(f(apx * abx) + f(apy * aby)) / squaredMagnitude);
+  const ct = t < 0 ? 0 : t > 1 ? 1 : t;
+  return { x: f(ax + f(abx * ct)), y: f(ay + f(aby * ct)) };
+}
+
 export function closestPointOnLine(lineA: Vec2, lineB: Vec2, targetPoint: Vec2): Vec2 {
   return closestPointOnLineOrNull(lineA, lineB, targetPoint) ?? lineA;
 }

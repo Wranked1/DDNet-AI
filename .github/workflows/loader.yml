@@ -1,0 +1,320 @@
+# The DDNet AI loader (loader/): builds the Windows exe, runs its self-test
+# against the latest public release, and uploads the exe as a workflow
+# artifact only: no release, no tag. Runs only by hand (Actions > Loader >
+# Run workflow, or `gh workflow run loader.yml --ref <branch>`). The exe
+# for a release is built without the cache (the default); the build record
+# says which it was, and the release tooling (not in this repository)
+# refuses an exe built with it.
+# Every action is pinned to a commit (the tag it had is in the comment), and
+# the Rust version to loader/rust-toolchain.toml.
+name: Loader
+
+on:
+  workflow_dispatch:
+    inputs:
+      cache:
+        description: "Use the build cache (quicker; never for the exe that goes into a release)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: loader-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+    steps:
+      # Only what the loader is built from.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            loader
+            app/ui
+            app/icons
+
+      - name: Toolchain (loader/rust-toolchain.toml)
+        working-directory: loader
+        shell: pwsh
+        run: |
+          rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { rustup toolchain install 1.100.0 --profile minimal }
+          rustup show active-toolchain
+          $v = (rustc --version)
+          Write-Host $v
+          cargo --version
+          if ($v -notmatch '^rustc 1\.100\.0 ') { throw "loader/ gets $v, not loader/rust-toolchain.toml's 1.100.0" }
+
+      # The registry and the compiled dependencies, kept between runs (and
+      # after a failed one, so a fix does not rebuild Tauri from scratch).
+      # Only when asked: the exe that goes into a release is built from
+      # nothing but the locked sources.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: inputs.cache
+        with:
+          workspaces: loader -> target
+          cache-on-failure: true
+
+      - name: The window's look (app/ui -> loader/ui/shared)
+        run: node loader/tools/sync-ui.mjs
+
+      - name: Core tests
+        timeout-minutes: 20
+        working-directory: loader
+        run: cargo test -p loader-core --locked
+
+      - name: Build
+        timeout-minutes: 40
+        working-directory: loader
+        run: cargo build -p ddnet-ai-loader --release --locked
+
+      # The install path end to end on Windows: latest release, checksum,
+      # download stopped and resumed, tampered zip and zip-slip refused,
+      # install, update, running check, shortcut (src-tauri/src/selftest.rs).
+      - name: Self-test against the latest release
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          # A folder that is not the self-test's own is refused and left as it is.
+          $foreign = Join-Path $env:RUNNER_TEMP "not-a-selftest"
+          New-Item -ItemType Directory -Force $foreign | Out-Null
+          Set-Content (Join-Path $foreign "mine.txt") "mine"
+          $q = Start-Process -FilePath "loader\target\release\ddnet-ai-loader.exe" -ArgumentList @("--selftest", "`"$foreign`"", "`"$env:RUNNER_TEMP\foreign.json`"") -Wait -PassThru
+          Get-Content "$env:RUNNER_TEMP\foreign.json"
+          if ($q.ExitCode -eq 0 -or -not (Test-Path (Join-Path $foreign "mine.txt"))) { throw "the self-test took a foreign folder" }
+          $dir = Join-Path $env:RUNNER_TEMP "loader-selftest"
+          $report = Join-Path $env:RUNNER_TEMP "selftest.json"
+          $p = Start-Process -FilePath "loader\target\release\ddnet-ai-loader.exe" -ArgumentList @("--selftest", "`"$dir`"", "`"$report`"") -Wait -PassThru
+          if (Test-Path $report) { Get-Content $report } else { Write-Host "no report" }
+          if ($p.ExitCode -ne 0) { throw "self-test failed with exit code $($p.ExitCode)" }
+          Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+
+      # The window itself: the exe starts, WebView2 draws the page, and the
+      # page reaches the Rust side (loader.log gets "page ready" from the
+      # page's own call, then the result of its release check), plus a
+      # picture of the real window for the record.
+      - name: Window smoke test
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out-shot | Out-Null
+          $p = Start-Process -FilePath "loader\target\release\ddnet-ai-loader.exe" -PassThru
+          Start-Sleep -Seconds 15
+          $alive = -not $p.HasExited
+          try {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("out-shot\window-on-runner.png")
+            Write-Host "screenshot $($b.Width)x$($b.Height)"
+          } catch { Write-Host "no screenshot: $_" }
+          $data = Join-Path $env:LOCALAPPDATA "DDNet AI Loader"
+          $log = Join-Path $data "loader.log"
+          if (Test-Path $log) { Get-Content $log; Copy-Item $log out-shot\ } else { Write-Host "no loader.log" }
+          Get-ChildItem $data -ErrorAction SilentlyContinue | Format-Table Name, Length
+          if ($alive) { Stop-Process -Id $p.Id -Force }
+          $text = if (Test-Path $log) { Get-Content $log -Raw } else { "" }
+          if (-not $alive) { throw "the window exited by itself (code $($p.ExitCode))" }
+          if ($text -notmatch "page ready") { throw "the page never reached the Rust side" }
+          if ($text -notmatch "check (ok|failed)") { throw "the page did not run its release check" }
+
+      # DLL planting: the exe run from a folder (Downloads, say) that also
+      # holds broken DLLs under the names it imports or loads. They must not be
+      # taken (build.rs /DEPENDENTLOADFLAG and SetDefaultDllDirectories): the
+      # window still starts and its page still answers.
+      - name: Planted DLLs beside the exe are not loaded
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path "loader\target\release\ddnet-ai-loader.exe").Path
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1).FullName
+          $deps = & $dumpbin /nologo /dependents $exe | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.-]+\.dll$' }
+          & $dumpbin /nologo /loadconfig $exe | Select-String -Pattern "Dependent"
+          $known = (Get-Item "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs").GetValueNames() | ForEach-Object { (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs").$_ }
+          $plant = @($deps | Where-Object { $_ -notmatch '^api-ms-' -and $_ -notmatch '^ext-ms-' -and ($known -notcontains $_) }) + @("version.dll", "dwmapi.dll", "uxtheme.dll", "winhttp.dll", "propsys.dll") | ForEach-Object { $_.ToLower() } | Sort-Object -Unique
+          Write-Host "imports: $($deps -join ', ')"
+          Write-Host "planted: $($plant -join ', ')"
+          Set-Content (Join-Path $env:RUNNER_TEMP "planted.txt") $plant
+          $dl = Join-Path $env:RUNNER_TEMP "Downloads"
+          New-Item -ItemType Directory -Force $dl | Out-Null
+          Copy-Item $exe (Join-Path $dl "DDNet-AI-Installer.exe")
+          foreach ($d in $plant) { Set-Content -Path (Join-Path $dl $d) -Value "not a DLL: planted by the loader workflow" }
+          $data = Join-Path $env:LOCALAPPDATA "DDNet AI Loader"
+          $log = Join-Path $data "loader.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath (Join-Path $dl "DDNet-AI-Installer.exe") -WorkingDirectory $dl -PassThru
+          Start-Sleep -Seconds 15
+          $alive = -not $p.HasExited
+          $text = if (Test-Path $log) { Get-Content $log -Raw } else { "" }
+          Write-Host $text
+          if ($alive) { Stop-Process -Id $p.Id -Force }
+          if (-not $alive) { throw "the exe beside planted DLLs exited (code $($p.ExitCode))" }
+          if ($text -notmatch "page ready") { throw "the window beside planted DLLs never drew its page" }
+          if ($text -match "SetDefaultDllDirectories failed") { throw "SetDefaultDllDirectories failed" }
+
+      # The "change" button's folder picker under the DLL rule, from the same
+      # folder of planted DLLs (the shell's dialog loads many DLLs of its own):
+      # --smoke-dialog opens it once the page is up, this step closes it from
+      # outside (WM_CLOSE, as the dialog's own close button), and the loader
+      # must log that it came back and exit 0.
+      - name: Folder picker opens and closes beside planted DLLs
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class Dlg {
+            delegate bool EnumProc(IntPtr h, IntPtr l);
+            [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+            public static string Title = "";
+            public static IntPtr Find(uint pid) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((h, l) => {
+                uint p; GetWindowThreadProcessId(h, out p);
+                if (p != pid || !IsWindowVisible(h)) return true;
+                var c = new StringBuilder(64); GetClassName(h, c, 64);
+                if (c.ToString() != "#32770") return true;
+                var t = new StringBuilder(256); GetWindowText(h, t, 256); Title = t.ToString();
+                found = h; return false;
+              }, IntPtr.Zero);
+              return found;
+            }
+          }
+          "@
+          $dl = Join-Path $env:RUNNER_TEMP "Downloads"
+          $log = Join-Path $env:LOCALAPPDATA "DDNet AI Loader\loader.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath (Join-Path $dl "DDNet-AI-Installer.exe") -ArgumentList "--smoke-dialog" -WorkingDirectory $dl -PassThru
+          $h = [IntPtr]::Zero
+          $until = (Get-Date).AddSeconds(60)
+          while ((Get-Date) -lt $until -and -not $p.HasExited -and $h -eq [IntPtr]::Zero) {
+            Start-Sleep -Milliseconds 500
+            $h = [Dlg]::Find([uint32]$p.Id)
+          }
+          if ($h -eq [IntPtr]::Zero) {
+            if (Test-Path $log) { Get-Content $log }
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+            throw "no folder picker appeared (exited: $($p.HasExited))"
+          }
+          Write-Host "folder picker up: '$([Dlg]::Title)'"
+          # let it draw its views (and load what it loads), then close it
+          Start-Sleep -Seconds 4
+          if ($p.HasExited) { throw "the loader died with the picker open (code $($p.ExitCode))" }
+          [Dlg]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+          if (-not $p.WaitForExit(30000)) { Stop-Process -Id $p.Id -Force; throw "the loader did not exit after the picker closed" }
+          $text = if (Test-Path $log) { Get-Content $log -Raw } else { "" }
+          Write-Host $text
+          if ($p.ExitCode -ne 0) { throw "exit code $($p.ExitCode)" }
+          if ($text -notmatch "dialog smoke: the folder picker opened and closed \(cancelled\)") { throw "the loader did not log the picker coming back" }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: loader-window-screenshot
+          path: out-shot/
+          retention-days: 14
+          if-no-files-found: warn
+
+      # The release asset's own names (no spaces, GitHub would turn them into
+      # dots). The release tooling (not in this repository) checks the exe
+      # against its .sha256 and its build record, and uploads the record with
+      # it. The record names no repository and no branch: it goes into the
+      # public release.
+      - name: Package
+        shell: pwsh
+        env:
+          WITH_CACHE: ${{ inputs.cache }}
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item "loader\target\release\ddnet-ai-loader.exe" "out\DDNet-AI-Installer.exe"
+          $h = (Get-FileHash "out\DDNet-AI-Installer.exe" -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item "out\DDNet-AI-Installer.exe").Length
+          # the toolchain the build used: loader/rust-toolchain.toml's, read in loader/
+          Push-Location loader
+          try { $rustc = (rustc --version) } finally { Pop-Location }
+          if ($rustc -notmatch '^rustc 1\.100\.0 ') { throw "built with $rustc, not loader/rust-toolchain.toml's 1.100.0" }
+          $when = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm 'UTC'")
+          # the release tooling reads this line: keep them in step
+          $by = if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") { "run by hand" } else { "on $env:GITHUB_EVENT_NAME" }
+          $cache = if ($env:WITH_CACHE -eq "true") { "with the build cache" } else { "no build cache" }
+          [IO.File]::WriteAllText("out\DDNet-AI-Installer.exe.sha256", "$h  DDNet-AI-Installer.exe`n")
+          $record = @(
+            "DDNet-AI-Installer.exe",
+            "sha256 $h",
+            "size $size bytes",
+            "commit $env:GITHUB_SHA",
+            "built by GitHub Actions run $env:GITHUB_RUN_ID (attempt $env:GITHUB_RUN_ATTEMPT), $by, $cache, on $env:ImageOS $env:ImageVersion, $when",
+            "$rustc, cargo build --release --locked"
+          ) -join "`n"
+          [IO.File]::WriteAllText("out\DDNet-AI-Installer.BUILD.txt", "$record`n")
+          # the exe that ships has the DLL rule for its own imports (build.rs)
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1).FullName
+          if (-not (& $dumpbin /nologo /loadconfig "out\DDNet-AI-Installer.exe" | Select-String -Pattern "0800 Dependent Load Flag")) { throw "the exe has no /DEPENDENTLOADFLAG:0x800" }
+          Get-ChildItem out | Format-Table Name, Length
+          Get-Content "out\DDNet-AI-Installer.exe.sha256"
+          Get-Content "out\DDNet-AI-Installer.BUILD.txt"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ddnet-ai-loader-windows
+          path: out/
+          retention-days: 14
+          if-no-files-found: error
+
+      # The planted-DLL check's own check: the same exe built without the DLL
+      # rule (feature no-dll-rule: no /DEPENDENTLOADFLAG, no
+      # SetDefaultDllDirectories) must fail beside the same planted DLLs, or
+      # the check above proves nothing. After the artifact is uploaded (this
+      # build overwrites target\release); only the last crate is built again.
+      - name: Control build without the DLL rule
+        timeout-minutes: 15
+        working-directory: loader
+        run: cargo build -p ddnet-ai-loader --release --locked --features no-dll-rule
+
+      - name: Without the DLL rule the planted DLLs are taken (control)
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path "loader\target\release\ddnet-ai-loader.exe").Path
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1).FullName
+          if (& $dumpbin /nologo /loadconfig $exe | Select-String -Pattern "0800 Dependent Load Flag") { throw "the control build still has the flag" }
+          $plant = Get-Content (Join-Path $env:RUNNER_TEMP "planted.txt")
+          $dl = Join-Path $env:RUNNER_TEMP "Downloads-control"
+          New-Item -ItemType Directory -Force $dl | Out-Null
+          Copy-Item $exe (Join-Path $dl "DDNet-AI-Installer.exe")
+          foreach ($d in $plant) { Set-Content -Path (Join-Path $dl $d) -Value "not a DLL: planted by the loader workflow" }
+          $log = Join-Path $env:LOCALAPPDATA "DDNet AI Loader\loader.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath (Join-Path $dl "DDNet-AI-Installer.exe") -WorkingDirectory $dl -PassThru
+          Start-Sleep -Seconds 15
+          $exited = $p.HasExited
+          $code = if ($exited) { "0x{0:X8}" -f $p.ExitCode } else { "running" }
+          $text = if (Test-Path $log) { Get-Content $log -Raw } else { "" }
+          if (-not $exited) { Stop-Process -Id $p.Id -Force }
+          Write-Host "control: exited=$exited code=$code log:"
+          Write-Host $text
+          # It must not even reach main (no log line at all): stuck in or killed
+          # by the Windows loader (bad image, DLL not found, DLL init failed).
+          $loaderError = @("0xC000007B", "0xC0000135", "0xC0000142") -contains $code
+          if (-not ($text -eq "" -and (-not $exited -or $loaderError))) { throw "the exe without the DLL rule got past the planted DLLs (exited=$exited code=$code): the planted-DLL check would not catch a missing /DEPENDENTLOADFLAG" }
+          Write-Host "control failed as it should, before main: the planted-DLL check catches a missing /DEPENDENTLOADFLAG"

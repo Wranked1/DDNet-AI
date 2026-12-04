@@ -148,6 +148,68 @@ export function patchRedirect(): boolean {
   }
 }
 
+let mapParsePatched = false;
+
+export function patchMapParse(): boolean {
+  if (mapParsePatched) return true;
+  try {
+    const require = createRequire(import.meta.url);
+    const mod = require("teeworlds/lib/components/twmap.js") as { TwMap?: { prototype: Record<string, unknown> } };
+    const proto = mod.TwMap?.prototype;
+    if (proto === undefined || typeof proto.parseMap !== "function") return false;
+    proto.parseMap = function skipParseMap(): void {};
+    mapParsePatched = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const MAX_MAP_BYTES = 64 * 1024 * 1024;
+let mapSizePatched = false;
+
+type TwMapLike = { mapBuffer: Buffer; current_downloading_chunk: number; announcedSize?: number; overSize?: boolean; store?: Buffer };
+
+export function patchMapSize(): boolean {
+  if (mapSizePatched) return true;
+  try {
+    const require = createRequire(import.meta.url);
+    const mod = require("teeworlds/lib/components/twmap.js") as { TwMap?: new (name: string, crc: number, size: number) => TwMapLike };
+    const Base = mod.TwMap;
+    if (Base === undefined || typeof (Base.prototype as unknown as { appendChunk?: unknown }).appendChunk !== "function") return false;
+    const proto = Base.prototype as unknown as { appendChunk: (index: number, data: Buffer) => void };
+    proto.appendChunk = function limitedAppendChunk(this: TwMapLike, index: number, data: Buffer): void {
+
+      if (index !== this.current_downloading_chunk) return;
+      const announced = typeof this.announcedSize === "number" && this.announcedSize >= 0 ? this.announcedSize : MAX_MAP_BYTES;
+      const limit = Math.min(announced, MAX_MAP_BYTES);
+      const need = this.mapBuffer.length + data.length;
+      if (this.overSize === true || need > limit) {
+        this.overSize = true;
+        throw new Error("crc mismatch while downloading map: over the size the server announced");
+      }
+      if (this.store === undefined || this.store.length < need) {
+        const grown = Buffer.allocUnsafe(Math.min(limit, Math.max(need, (this.store?.length ?? 0) * 2, 65536)));
+        this.mapBuffer.copy(grown);
+        this.store = grown;
+      }
+      data.copy(this.store, this.mapBuffer.length);
+      this.mapBuffer = this.store.subarray(0, need);
+    };
+    class SizedTwMap extends (Base as new (name: string, crc: number, size: number) => TwMapLike) {
+      constructor(name: string, crc: number, size: number) {
+        super(name, crc, size);
+        this.announcedSize = size;
+      }
+    }
+    mod.TwMap = SizedTwMap;
+    mapSizePatched = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 type MapDetailsClient = { on(event: string, listener: (...a: unknown[]) => void): unknown; lastMapDetails?: object | null };
 
 export function keepMapOnGameConnection(client: MapDetailsClient): void {

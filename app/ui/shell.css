@@ -155,6 +155,41 @@ input.bad{border-color:var(--bad)}
 .left{display:flex;flex-direction:column;gap:14px;min-width:0}
 .side{display:flex;flex-direction:column;gap:18px;min-width:0;min-height:0;overflow:auto}
 
+.ad-banner{display:flex;flex-direction:column;gap:7px;flex:none;min-width:0;overflow:hidden;background:var(--paper);border:1px solid var(--rule);border-radius:9px;padding:11px 16px 10px;color:var(--ink)}
+.ad-banner.own{border-style:dashed;border-color:var(--rule2)}
+
+.ad-banner.acc-green{border-color:#23863d;border-top:4px solid #23863d;padding-top:8px}
+.ad-banner.acc-blue{border-color:#1769b3;border-top:4px solid #1769b3;padding-top:8px}
+.ad-banner.acc-orange{border-color:#c2560f;border-top:4px solid #c2560f;padding-top:8px}
+.ad-banner.acc-violet{border-color:#6f45c9;border-top:4px solid #6f45c9;padding-top:8px}
+html[data-theme="dark"] .ad-banner.acc-green{border-color:#36b24a}
+html[data-theme="dark"] .ad-banner.acc-blue{border-color:#3aa0f0}
+html[data-theme="dark"] .ad-banner.acc-orange{border-color:#f0954a}
+html[data-theme="dark"] .ad-banner.acc-violet{border-color:#a98bf0}
+.ad-tag{display:flex;flex-wrap:wrap;align-items:center;gap:0 4px;font-size:12px;color:var(--faint);overflow-wrap:anywhere}
+.ad-mark{font-size:11.5px;font-weight:600;line-height:16px;padding:0 6px;border-radius:5px;border:1px solid var(--rule2);color:var(--mut)}
+.ad-who{white-space:normal}
+.ad-body{display:block;min-width:0;max-height:270px;overflow:hidden;contain:layout paint style;isolation:isolate}
+.ad-body:not(.ready){visibility:hidden}
+.ad-tg{display:flex;align-items:center;gap:6px;margin-top:1px;padding-top:8px;border-top:1px dashed var(--rule);font-size:12px;color:var(--faint);text-decoration:none;min-width:0}
+.ad-tg .ic{width:12px;height:12px}
+.ad-tg span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.ad-tg b{font-weight:500;color:var(--on);white-space:nowrap}
+.ad-tg:hover b{text-decoration:underline}
+.ad-own{display:flex;flex-direction:column;gap:7px;min-width:0}
+.ad-own p{margin:0}
+.ad-own-t{font-size:15px;font-weight:600;line-height:1.3}
+.ad-own .ad-own-s{font-size:13px;color:var(--mut);margin-top:-4px}
+.ad-own-l{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:3px;font-size:13px;color:var(--mut)}
+.ad-own-l li{display:flex;align-items:center;gap:7px;min-width:0}
+.ad-own-l li span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ad-own-l .ic{width:13px;height:13px;color:var(--ok)}
+.ad-own-b{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;margin-top:2px}
+.ad-own-b .btn{height:30px;font-size:13px;padding:0 12px;text-decoration:none}
+.ad-own-link{font-size:13px;color:var(--on);text-decoration:none;white-space:nowrap}
+.ad-own-link:hover{text-decoration:underline}
+@media (max-height:640px){.ad-banner{gap:5px;padding:9px 14px 8px}.ad-banner.acc-green,.ad-banner.acc-blue,.ad-banner.acc-orange,.ad-banner.acc-violet{padding-top:6px}.ad-body{max-height:170px}.ad-own-l li:nth-child(n+2){display:none}.ad-tg{padding-top:5px}}
+
 .prof{background:linear-gradient(#262b3a,#1d2029);color:#fff;border-radius:12px;height:262px;position:relative;overflow:hidden;flex:none}
 .prof::after{content:"";position:absolute;left:0;right:0;bottom:0;height:34px;background:repeating-linear-gradient(90deg,#3a4256 0 33px,#30374a 33px 34px);border-top:4px solid #56607a}
 .plate-slot{position:absolute;inset:0}
@@ -490,6 +525,9 @@ nav.sec button.on{background:var(--paper);color:var(--ink);box-shadow:0 0 0 1px 
 .toast{pointer-events:auto;max-width:420px;padding:10px 14px;border-radius:10px;background:#1b1e27;color:#eef3fa;box-shadow:var(--shadow);display:flex;gap:9px;align-items:center;animation:pop .18s ease-out;font-size:13.5px}
 .toast.ok .ic{color:#6fe0a0}.toast.error .ic{color:#ff9d86}.toast.warn .ic{color:#ffd37a}.toast.info .ic{color:#9ccbff}
 .toast.out{opacity:0;transform:translateY(6px);transition:all .25s}
+.toast .tact{flex:none;margin-left:4px;padding:4px 10px;border-radius:7px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.1);color:inherit;font:inherit;font-size:12.5px;cursor:pointer}
+.toast .tact:hover{background:rgba(255,255,255,.2)}
+.toast .tact:disabled{opacity:.5;cursor:default}
 .progress{height:3px;border-radius:2px;background:rgba(255,255,255,.15);overflow:hidden;width:180px}
 .progress i{display:block;height:100%;background:#9ccbff;transition:width .15s}
 @keyframes pop{from{transform:translateY(8px);opacity:0}}

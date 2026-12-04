@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app's own texts (the wait screen, the notification, the hint, the tile), English: the default. Russian is in
+     values-ru; Android picks by the phone's languages, or by the language chosen for this app in the phone's settings
+     (res/xml/locales_config.xml). "lang" is the language of this file: the bot starts in it (BotService, LANG). -->
+<resources>
+    <string name="app_name">DDNet AI</string>
+    <string name="lang" translatable="false">en</string>
+    <string name="note_playing">The bot is playing. Tap to open its page.</string>
+    <string name="note_stop">Stop</string>
+    <string name="note_online">The bot is in the game: %1$s</string>
+    <string name="note_connecting">The bot is connecting: %1$s</string>
+    <string name="note_out">The bot is not in the game: %1$s</string>
+    <string name="note_no_link">No connection to the server; the bot is connecting again</string>
+    <string name="note_again">The bot stopped and is starting again</string>
+    <string name="wait_starting">The bot is starting…</string>
+    <string name="wait_unpacking">First start: unpacking the bot\'s files. This takes up to a minute.</string>
+    <string name="wait_about">The bot plays on when you leave the app or turn the screen off. The notification stops it.</string>
+    <string name="wait_stopped">The bot is stopped. Tap here to start it again.</string>
+    <string name="wait_ended">The bot has ended. Tap here to start it again.</string>
+    <string name="wait_port">The bot\'s page port (7777) is taken by another app, so the page is not opened. Close that app and start the bot again: Stop in the notification, then here.</string>
+    <string name="wait_log">The bot has not answered yet. The end of its log:</string>
+    <string name="hint_kills">Android closed the app in the background and the bot stopped (%1$d so far). To keep it playing with the screen off, take the battery limit off this app. Tap here: the app\'s settings open; there, Battery, then Unrestricted.</string>
+    <string name="tile_on">playing</string>
+    <string name="tile_off">stopped</string>
+</resources>

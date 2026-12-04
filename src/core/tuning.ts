@@ -172,6 +172,7 @@ export const TILE_AIR = 0;
 export const TILE_SOLID = 1;
 export const TILE_DEATH = 2;
 export const TILE_NOHOOK = 3;
+export const TILE_NOLASER = 4;
 export const TILE_FREEZE = 9;
 export const TILE_UNFREEZE = 11;
 
@@ -198,6 +199,13 @@ export const TILE_TELECHECKIN = 31;
 export const TILE_TELECHECKINEVIL = 63;
 
 export const TILE_TELE_LASER_DISABLE = 129;
+
+export const TILE_TELE_GUN_ENABLE = 96;
+export const TILE_TELE_GUN_DISABLE = 97;
+export const TILE_TELE_GRENADE_ENABLE = 112;
+export const TILE_TELE_GRENADE_DISABLE = 113;
+export const TILE_TELE_LASER_ENABLE = 128;
+export const TILE_TELEINWEAPON = 14;
 export const TILE_LFREEZE = 144;
 export const TILE_LUNFREEZE = 145;
 
@@ -219,6 +227,27 @@ export const TILE_ENTITY_ARMOR_SHOTGUN = ENTITY_OFFSET + 35;
 export const TILE_ENTITY_ARMOR_GRENADE = ENTITY_OFFSET + 36;
 export const TILE_ENTITY_ARMOR_NINJA = ENTITY_OFFSET + 37;
 export const TILE_ENTITY_ARMOR_LASER = ENTITY_OFFSET + 38;
+
+export const TILE_JUMP = 7;
+export const TILE_SOLO_ENABLE = 21;
+export const TILE_SOLO_DISABLE = 22;
+export const TILE_SWITCHTIMEDOPEN = 22;
+export const TILE_SWITCHTIMEDCLOSE = 23;
+export const TILE_SWITCHOPEN = 24;
+export const TILE_SWITCHCLOSE = 25;
+
+export const TILE_SUBTRACT_TIME = 95;
+export const TILE_ALLOW_TELE_GUN = 98;
+export const TILE_ALLOW_BLUE_TELE_GUN = 99;
+export const TILE_NPC_DISABLE = 88;
+export const TILE_NPH_DISABLE = 91;
+export const TILE_NPC_ENABLE = 104;
+
+export const TILE_NPH_ENABLE = 107;
+
+export const ENTITY_LASER_SHORT = 19;
+export const ENTITY_LASER_LONG = 21;
+export const ENTITY_DOOR = 49;
 
 export const TILE_THROUGH_CUT = 5;
 export const TILE_THROUGH = 6;
@@ -245,3 +274,7 @@ export const CANTMOVE_DOWN = 1 << 3;
 export const CFLAG_SOLID = 1 << 0;
 export const CFLAG_DEATH = 1 << 1;
 export const CFLAG_NOHOOK = 1 << 2;
+
+export const CFLAG_TELEINHOOK = 1 << 4;
+
+export const TILE_TELEINHOOK = 15;

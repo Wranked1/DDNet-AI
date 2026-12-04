@@ -1,16 +1,26 @@
 import type { Collision } from "../core/collision.ts";
 import { HOOK_FLYING, HOOK_GRABBED, HOOK_IDLE } from "../core/characterCore.ts";
 import type { CharacterCore } from "../core/characterCore.ts";
-import { CFLAG_NOHOOK, PHYSICAL_SIZE, TILE_TELECHECKIN, TILE_TELECHECKINEVIL, TILE_TELEIN, TILE_TELEINEVIL, TUNING } from "../core/tuning.ts";
+import { CFLAG_NOHOOK, PHYSICAL_SIZE, TILE_JETPACK_ENABLE, TILE_ENTITY_WEAPON_GRENADE, TILE_ENTITY_WEAPON_LASER, TILE_ENTITY_WEAPON_SHOTGUN, TILE_TELECHECKIN, TILE_TELECHECKINEVIL, TILE_TELEIN, TILE_TELEINEVIL, TILE_TELECHECKOUT, TILE_TELEOUT, TILE_SPEED_BOOST, TILE_SPEED_BOOST_OLD, TUNING, SERVER_TICK_SPEED } from "../core/tuning.ts";
 import type { PlayerInput, TeeState } from "../core/types.ts";
-import { emptyInput } from "../core/types.ts";
+import { WEAPON_GRENADE, WEAPON_GUN, WEAPON_LASER, WEAPON_NINJA, WEAPON_SHOTGUN, emptyInput } from "../core/types.ts";
+import { freezeTicksOf, pickupsOf } from "../core/collision.ts";
+import { laserOrderOpen, telegunInPlay } from "../core/clockwork.ts";
 import { TRAJ_EVERY, libraryEntry, resolveAim, trajectoryNumbers } from "./segmentLibrary.ts";
 import type { Candidate, LibraryEntry, SegmentLibrary } from "./segmentLibrary.ts";
-import { FLAT_FREEZE_LEFT, FLAT_JUMPED, FLAT_TICK, FLAT_HOOK_STATE, FLAT_HOOK_X, FLAT_HOOK_Y, FLAT_POS_X, FLAT_POS_Y, FLAT_PREV_X, FLAT_PREV_Y, FLAT_STRIDE, FLAT_VEL_X, FLAT_VEL_Y, SimWorld } from "../core/world.ts";
+import { SOLO_EXPAND_CAP, SOLO_PLAY_CAP, SOLO_RAYS, SOLO_RAY_FIELDS, SOLO_RAY_START_PX, SOLO_SUMMARY, WASM_SUMMARY_FIELDS, wasmMapForget, wasmSoloWorldOf } from "../core/wasmSim.ts";
+import type { WasmSoloWorld } from "../core/wasmSim.ts";
+import { FLAT_ALIVE, FLAT_DEEP_FROZEN, FLAT_FREEZE_LEFT, FLAT_JETPACK, FLAT_JUMPED, FLAT_WEAPON_GOT, FLAT_TICK, FLAT_HOOK_STATE, FLAT_HOOK_X, FLAT_HOOK_Y, FLAT_POS_X, FLAT_POS_Y, FLAT_PREV_X, FLAT_PREV_Y, FLAT_RELOAD, FLAT_STRIDE, FLAT_VEL_X, FLAT_VEL_Y, FLAT_WEAPON, NINJA_DURATION_TICKS, NINJA_FLAT_ACTIVATION_TICK, NINJA_FLAT_DIR_X, NINJA_FLAT_DIR_Y, NINJA_FLAT_HIT_0, NINJA_FLAT_LAST_WEAPON, NINJA_FLAT_MOVE_TIME, NINJA_FLAT_OLD_VEL, NINJA_SHIELD_TICK, SimWorld, flatStrideOf, ninjaFlatOffsetOf } from "../core/world.ts";
 
 export type TileBox = { x0: number; y0: number; x1: number; y1: number };
 
-export type PathGoal = { zone: readonly TileBox[]; spots: readonly { tx: number; ty: number }[]; stop: boolean; enter?: boolean; thaw?: boolean; pass?: boolean; tele?: boolean; field?: Float64Array };
+export type PathBeyond = { cost: Float64Array; width: number; max: number; tx: number; ty: number; radius: number };
+
+export type PathMinSpeed = { dx: number; dy: number; v: number };
+
+export type CargoRestGoal = { row: number; x0: number; x1: number; stop?: true }[];
+
+export type PathGoal = { zone: readonly TileBox[]; spots: readonly { tx: number; ty: number }[]; stop: boolean; enter?: boolean; thaw?: boolean; pass?: boolean; tele?: boolean; checkIn?: boolean; field?: Float64Array; beyond?: PathBeyond; minSpeed?: PathMinSpeed; fieldOpen?: { door: number; field: Float64Array }; cargoRest?: CargoRestGoal; carrierZone?: readonly TileBox[]; cargoAlone?: true; cargoHeld?: true; carrierStop?: true; switchOff?: number; partnerPass?: true };
 
 const TILE = 32;
 const HALF = PHYSICAL_SIZE / 2;
@@ -22,7 +32,7 @@ export function restSafe(sim: SimWorld, st: Float64Array, off: number, ticks: nu
 }
 
 function restPlay(sim: SimWorld, st: Float64Array, off: number, ticks: number): number {
-  sim.loadFlat(0, st, off);
+  sim.loadFlat(0, st, off, sim.flatStride);
   sim.setInput(0, NO_KEYS);
   for (let t = 0; t < ticks; t++) {
     sim.step();
@@ -31,17 +41,114 @@ function restPlay(sim: SimWorld, st: Float64Array, off: number, ticks: number): 
   return ticks;
 }
 
-function grounded(col: Collision, x: number, y: number): boolean {
+export function grounded(col: Collision, x: number, y: number): boolean {
   return col.isSolid(x + HALF, y + HALF + 5) || col.isSolid(x - HALF, y + HALF + 5);
 }
 
-export function goalReached(col: Collision, goal: PathGoal, x: number, y: number, vx: number, frozen: boolean): boolean {
+export function speedAlong(d: { dx: number; dy: number }, vx: number, vy: number): number {
+  return vx * d.dx + (vy > 0 && d.dy > 0 ? 0 : vy * d.dy);
+}
+
+export function goalReached(col: Collision, goal: PathGoal, x: number, y: number, vx: number, frozen: boolean, vy = 0): boolean {
+
+  if (goal.cargoRest !== undefined) return false;
   if (frozen && goal.enter !== true) return false;
+  const ms = goal.minSpeed;
+  if (ms !== undefined && speedAlong(ms, vx, vy) < ms.v) return false;
   const tx = Math.trunc(x / TILE);
   const ty = Math.trunc(y / TILE);
   let inZone = false;
   for (const b of goal.zone) if (tx >= b.x0 && tx <= b.x1 && ty >= b.y0 && ty <= b.y1) inZone = true;
-  if (!inZone) return false;
+  if (!inZone) {
+    const b = goal.beyond;
+    if (b === undefined || Math.abs(tx - b.tx) > b.radius || Math.abs(ty - b.ty) > b.radius || tx < 0 || ty < 0 || tx >= b.width) return false;
+    const c = b.cost[ty * b.width + tx];
+    return c <= b.max;
+  }
+  if (goal.enter === true || goal.pass === true) return true;
+  let near = false;
+  for (const s of goal.spots) if (Math.max(Math.abs(x / TILE - (s.tx + 0.5)), Math.abs(y / TILE - (s.ty + 0.5))) <= 1) near = true;
+  if (!near) return false;
+  if (goal.stop && (!grounded(col, x, y) || Math.abs(vx) > 3)) return false;
+  return true;
+}
+
+let frozenPass = false;
+export function setFrozenPass(on: boolean): void {
+  frozenPass = on;
+}
+export function frozenPassOn(): boolean {
+  return frozenPass;
+}
+
+export function fieldZeroAt(col: Collision, goal: PathGoal, x: number, y: number): boolean {
+  const f = goal.field;
+  if (f === undefined) return false;
+  const tx = Math.trunc(x / TILE);
+  const ty = Math.trunc(y / TILE);
+  if (tx < 0 || ty < 0 || tx >= col.width || ty >= col.height) return false;
+  const v = f[ty * col.width + tx];
+  return v !== undefined && v <= 0;
+}
+
+export type ZoneTable = { x0: number; y0: number; w: number; h: number; bits: Uint8Array };
+const ZONE_TABLE_MAX_TILES = 1 << 20;
+const zoneTables = new WeakMap<readonly TileBox[], ZoneTable | null>();
+export function zoneTableOf(zone: readonly TileBox[]): ZoneTable | null {
+  const kept = zoneTables.get(zone);
+  if (kept !== undefined) return kept;
+  let t: ZoneTable | null = null;
+  if (zone.length > 0) {
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (const b of zone) {
+      x0 = Math.min(x0, b.x0);
+      y0 = Math.min(y0, b.y0);
+      x1 = Math.max(x1, b.x1);
+      y1 = Math.max(y1, b.y1);
+    }
+    const X0 = Math.floor(x0);
+    const Y0 = Math.floor(y0);
+    const w = Math.ceil(x1) - X0 + 1;
+    const h = Math.ceil(y1) - Y0 + 1;
+    if (Number.isFinite(X0) && Number.isFinite(Y0) && Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0 && w * h <= ZONE_TABLE_MAX_TILES) {
+
+      const bits = new Uint8Array(w * h);
+      for (const b of zone) {
+        const tx0 = Math.max(X0, Math.ceil(b.x0));
+        const tx1 = Math.min(X0 + w - 1, Math.floor(b.x1));
+        const ty0 = Math.max(Y0, Math.ceil(b.y0));
+        const ty1 = Math.min(Y0 + h - 1, Math.floor(b.y1));
+        for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++) bits[(ty - Y0) * w + (tx - X0)] = 1;
+      }
+      t = { x0: X0, y0: Y0, w, h, bits };
+    }
+  }
+  zoneTables.set(zone, t);
+  return t;
+}
+
+export function goalReachedTabled(col: Collision, goal: PathGoal, table: ZoneTable | null, x: number, y: number, vx: number, frozen: boolean, vy: number): boolean {
+  if (table === null) return goalReached(col, goal, x, y, vx, frozen, vy);
+
+  if (goal.cargoRest !== undefined) return false;
+  if (frozen && goal.enter !== true) return false;
+  const ms = goal.minSpeed;
+  if (ms !== undefined && speedAlong(ms, vx, vy) < ms.v) return false;
+  const tx = Math.trunc(x / TILE);
+  const ty = Math.trunc(y / TILE);
+
+  const ix = tx - table.x0;
+  const iy = ty - table.y0;
+  const inZone = ix >= 0 && iy >= 0 && ix < table.w && iy < table.h && table.bits[iy * table.w + ix] === 1;
+  if (!inZone) {
+    const b = goal.beyond;
+    if (b === undefined || Math.abs(tx - b.tx) > b.radius || Math.abs(ty - b.ty) > b.radius || tx < 0 || ty < 0 || tx >= b.width) return false;
+    const c = b.cost[ty * b.width + tx];
+    return c <= b.max;
+  }
   if (goal.enter === true || goal.pass === true) return true;
   let near = false;
   for (const s of goal.spots) if (Math.max(Math.abs(x / TILE - (s.tx + 0.5)), Math.abs(y / TILE - (s.ty + 0.5))) <= 1) near = true;
@@ -163,6 +270,10 @@ function* unfreezeBelowGen(col: Collision, resumable: boolean): Generator<void, 
 
 export const DEAD_FREEZE_TICKS = 120;
 
+export function deadFreezeTicksOf(col: Collision): number {
+  return (freezeTicksOf(col) * DEAD_FREEZE_TICKS) / (3 * SERVER_TICK_SPEED);
+}
+
 export const RACE_FREEZE_TILE_TICKS = 30;
 
 export function buildField(col: Collision, goal: PathGoal, v: number, nearU: Uint8Array, deadWall = false): Float64Array {
@@ -181,6 +292,7 @@ export function drain<T>(g: Generator<unknown, T, void>): T {
 export function* buildFieldGen(col: Collision, goal: PathGoal, v: number, nearU: Uint8Array, deadWall = false): Generator<void, Float64Array, void> {
   const TW = col.width;
   const TH = col.height;
+  const deadFreeze = deadFreezeTicksOf(col);
   const solidT = (x: number, y: number): boolean => col.isSolid(x * TILE + 16, y * TILE + 16);
   const freezeT = (x: number, y: number): boolean => col.isAnyFreeze(x * TILE + 16, y * TILE + 16);
 
@@ -209,7 +321,7 @@ export function* buildFieldGen(col: Collision, goal: PathGoal, v: number, nearU:
     for (const b of goal.zone) {
       for (let ty = b.y0; ty <= b.y1; ty++) {
         for (let tx = b.x0; tx <= b.x1; tx++) {
-          if (tx < 0 || ty < 0 || tx >= TW || ty >= TH || solidT(tx, ty) || deathT(tx, ty) || (pass && freezeT(tx, ty)) || wall(tx, ty) || field[ty * TW + tx] === 0) continue;
+          if (tx < 0 || ty < 0 || tx >= TW || ty >= TH || solidT(tx, ty) || deathT(tx, ty) || (pass && goal.tele !== true && freezeT(tx, ty)) || wall(tx, ty) || field[ty * TW + tx] === 0) continue;
           field[ty * TW + tx] = 0;
           heap.push(ty * TW + tx, 0);
         }
@@ -232,7 +344,27 @@ export function* buildFieldGen(col: Collision, goal: PathGoal, v: number, nearU:
   const step = TILE / v;
   yield;
 
-  const tele = (goal.thaw === true || goal.tele === true) && !deadWall ? yield* teleEntrancesGen(col) : null;
+  let tele = (goal.thaw === true || goal.tele === true) && !deadWall ? yield* teleEntrancesGen(col) : null;
+
+  if (tele !== null && goal.checkIn === true && goal.tele === true && goal.zone.length === 1) {
+    const exit = goal.zone[0].y0 * TW + goal.zone[0].x0;
+    const entrance = tele.entrance.slice();
+    const mine: number[] = [];
+    for (let i = 0; i < entrance.length; i++) {
+      if (i % 65_536 === 0) yield;
+      const t = col.teleTypeAtIndex(i);
+      if ((t !== TILE_TELECHECKIN && t !== TILE_TELECHECKINEVIL) || col.teleNumberAtIndex(i) === 0) continue;
+
+      const x = i % TW;
+      const y = (i - x) / TW;
+      if (solidT(x, y) || deathT(x, y) || freezeT(x, y)) continue;
+      entrance[i] = 1;
+      mine.push(i);
+    }
+    const byExit = new Map(tele.byExit);
+    byExit.set(exit, [...(byExit.get(exit) ?? []), ...mine]);
+    tele = { byExit, entrance };
+  }
   let pops = 0;
   while (heap.len > 0) {
     if (++pops >= FIELD_POPS_PER_YIELD) {
@@ -269,7 +401,7 @@ export function* buildFieldGen(col: Collision, goal: PathGoal, v: number, nearU:
         if (wall(nx, ny)) continue;
         if (ox !== 0 && oy !== 0 && (solidT(x + ox, y) || solidT(x, y + oy))) continue;
         let c = ox !== 0 && oy !== 0 ? step * Math.SQRT2 : step;
-        if (thaw && !freezeT(nx, ny)) c += DEAD_FREEZE_TICKS;
+        if (thaw && !freezeT(nx, ny)) c += deadFreeze;
         c += raceFreeze;
         const ni = ny * TW + nx;
         if (tele !== null && tele.entrance[ni] === 1) continue;
@@ -382,7 +514,7 @@ export function* prepareTablesGen(col: Collision): Generator<void, void, void> {
   }
 }
 function fieldKey(goal: PathGoal, v: number, deadWall: boolean): string {
-  return `${goal.enter === true ? "enter|" : ""}${goal.pass === true ? "pass|" : ""}${goal.thaw === true ? "thaw|" : ""}${goal.tele === true ? "tele|" : ""}${deadWall ? "wall|" : ""}${v}|${goal.zone.map((b) => `${b.x0},${b.y0},${b.x1},${b.y1}`).join(";")}|${goal.spots.map((s) => `${s.tx},${s.ty}`).join(";")}`;
+  return `${goal.enter === true ? "enter|" : ""}${goal.pass === true ? "pass|" : ""}${goal.thaw === true ? "thaw|" : ""}${goal.tele === true ? "tele|" : ""}${goal.checkIn === true ? "cin|" : ""}${deadWall ? "wall|" : ""}${v}|${goal.zone.map((b) => `${b.x0},${b.y0},${b.x1},${b.y1}`).join(";")}|${goal.spots.map((s) => `${s.tx},${s.ty}`).join(";")}`;
 }
 export function fieldOf(col: Collision, goal: PathGoal, v: number, deadWall = false): Float64Array {
   return drain(fieldOfGen(col, goal, v, deadWall));
@@ -427,7 +559,12 @@ export type Macro = { dir: number; jump: number; hook: number; ang: number };
 export const MACRO_WAIT = -1;
 export const MACRO_ROOT = -2;
 
+const HALF_FLAG = 1 << 24;
+export const HALF_TICKS = 2;
+
 export const THROW_DIRS = 64;
+
+if (THROW_DIRS !== SOLO_RAYS) throw new Error(`pathfind: THROW_DIRS ${THROW_DIRS}, the module's rays ${SOLO_RAYS} (src/core/wasmSim.ts SOLO_RAYS, rust/ddsim lib.rs RAY_COUNT)`);
 const ANG_X = new Float64Array(THROW_DIRS);
 const ANG_Y = new Float64Array(THROW_DIRS);
 
@@ -439,7 +576,18 @@ for (let i = 0; i < THROW_DIRS; i++) {
 }
 
 export const encodeMacro = (m: Macro): number => (m.dir + 1) | (m.jump << 2) | (m.hook << 3) | (m.ang << 6);
-export const decodeMacro = (c: number): Macro => ({ dir: (c & 3) - 1, jump: (c >> 2) & 1, hook: (c >> 3) & 7, ang: c >> 6 });
+export const decodeMacro = (c: number): Macro => ({ dir: (c & 3) - 1, jump: (c >> 2) & 1, hook: (c >> 3) & 7, ang: (c >> 6) & 63 });
+
+export const FIRE_FLAG = 1 << 12;
+
+export const ARM_FLAG = 1 << 22;
+export const encodeArm = (m: Macro, weapon: number): number => encodeMacro(m) | ARM_FLAG | (weapon << 13);
+export const armWeaponOf = (c: number): number => (c >= 0 && (c & ARM_FLAG) !== 0 ? (c >> 13) & 7 : -1);
+export const encodeFire = (m: Macro, weapon: number, aim: number): number => encodeMacro(m) | FIRE_FLAG | (weapon << 13) | (aim << 16);
+export const fireWeaponOf = (c: number): number => (c >= 0 && (c & FIRE_FLAG) !== 0 ? (c >> 13) & 7 : -1);
+export const fireAimOf = (c: number): number => (c >> 16) & 63;
+
+export const fireHeldAt = (c: number, t: number): boolean => c >= 0 && (c & FIRE_FLAG) !== 0 && (((c >> 13) & 7) === WEAPON_GUN || t < 2);
 
 export function macroInput(code: number, t: number, startIdle: boolean, out: PlayerInput): PlayerInput {
   out.direction = 0;
@@ -447,8 +595,19 @@ export function macroInput(code: number, t: number, startIdle: boolean, out: Pla
   out.hook = 0;
   out.targetX = 0;
   out.targetY = -1;
+  out.fire = 0;
+  out.wantedWeapon = 0;
   if (code < 0) return out;
   const m = decodeMacro(code);
+  if ((code & FIRE_FLAG) !== 0) {
+    const a = fireAimOf(code);
+
+    const w = (code >> 13) & 7;
+    out.fire = w === WEAPON_GUN || t < 2 ? 1 : 0;
+    out.wantedWeapon = w + 1;
+    out.targetX = Math.round(ANG_X[a] * 256);
+    out.targetY = Math.round(ANG_Y[a] * 256);
+  } else if ((code & ARM_FLAG) !== 0) out.wantedWeapon = ((code >> 13) & 7) + 1;
   out.direction = m.dir;
   out.jump = m.jump === 1 && t < 2 ? 1 : 0;
   if (m.hook === 1) out.hook = 1;
@@ -461,6 +620,46 @@ export function macroInput(code: number, t: number, startIdle: boolean, out: Pla
   return out;
 }
 
+const weaponTiles = new WeakMap<Collision, { revision: number; tiles: readonly number[] }>();
+export function weaponTilesOf(col: Collision): readonly number[] {
+  const kept = weaponTiles.get(col);
+  if (kept !== undefined && kept.revision === col.revision) return kept.tiles;
+  const found = new Set<number>();
+  for (const p of pickupsOf(col).list) if (p.tile === TILE_ENTITY_WEAPON_GRENADE) found.add(Math.floor(p.y / TILE) * col.width + Math.floor(p.x / TILE));
+  const front = col.frontIndex;
+  const n = col.width * col.height;
+  for (let i = 0; i < n; i++) if (col.rawTileAtIndex(i) === TILE_JETPACK_ENABLE || (front !== undefined && front[i] === TILE_JETPACK_ENABLE)) found.add(i);
+  const out = [...found].sort((x, y) => x - y);
+  weaponTiles.set(col, { revision: col.revision, tiles: out });
+  return out;
+}
+
+export const mapHasWeapons = (col: Collision): boolean => weaponTilesOf(col).length > 0;
+
+const shotgunTiles = new WeakMap<Collision, { revision: number; tiles: readonly number[] }>();
+export function shotgunTilesOf(col: Collision): readonly number[] {
+  const kept = shotgunTiles.get(col);
+  if (kept !== undefined && kept.revision === col.revision) return kept.tiles;
+  const found = new Set<number>();
+  for (const p of pickupsOf(col).list) if (p.tile === TILE_ENTITY_WEAPON_SHOTGUN) found.add(Math.floor(p.y / TILE) * col.width + Math.floor(p.x / TILE));
+  const out = [...found].sort((x, y) => x - y);
+  shotgunTiles.set(col, { revision: col.revision, tiles: out });
+  return out;
+}
+export const mapHasShotgun = (col: Collision): boolean => shotgunTilesOf(col).length > 0;
+
+const laserTiles = new WeakMap<Collision, { revision: number; tiles: readonly number[] }>();
+export function laserTilesOf(col: Collision): readonly number[] {
+  const kept = laserTiles.get(col);
+  if (kept !== undefined && kept.revision === col.revision) return kept.tiles;
+  const found = new Set<number>();
+  for (const p of pickupsOf(col).list) if (p.tile === TILE_ENTITY_WEAPON_LASER) found.add(Math.floor(p.y / TILE) * col.width + Math.floor(p.x / TILE));
+  const out = [...found].sort((x, y) => x - y);
+  laserTiles.set(col, { revision: col.revision, tiles: out });
+  return out;
+}
+export const mapHasLaser = (col: Collision): boolean => laserTilesOf(col).length > 0;
+
 export function describeProgram(codes: readonly number[], edgeTicks: readonly number[]): string {
   let at = 0;
   const parts: string[] = [];
@@ -470,7 +669,10 @@ export function describeProgram(codes: readonly number[], edgeTicks: readonly nu
     else {
       const m = decodeMacro(c);
       const rope = m.hook === 0 ? "" : m.hook === 1 ? "h" : m.hook === 3 ? "h2" : `T${Math.round((m.ang * 360) / THROW_DIRS)}`;
-      parts.push(`${at}:${m.dir < 0 ? "L" : m.dir > 0 ? "R" : "-"}${m.jump ? "J" : ""}${rope}`);
+      const fw = fireWeaponOf(c);
+      const aw = armWeaponOf(c);
+      const shot = fw >= 0 ? `F${fw}@${Math.round((fireAimOf(c) * 360) / THROW_DIRS)}` : aw >= 0 ? `A${aw}` : "";
+      parts.push(`${at}:${m.dir < 0 ? "L" : m.dir > 0 ? "R" : "-"}${m.jump ? "J" : ""}${rope}${shot}`);
     }
     at += edgeTicks[e];
   }
@@ -489,6 +691,10 @@ export type PathSearchOpts = {
   w: number;
 
   v: number;
+
+  pruneV?: number;
+
+  pruneFieldV?: number;
 
   particles: number;
   dev: number;
@@ -514,9 +720,48 @@ export type PathSearchOpts = {
 
   throwJump: boolean;
 
+  halfStep?: boolean;
+  bucketCap?: number;
+
   corridor?: { states: Float64Array; lo: number; hi: number; px: number; graceTicks?: number } | null;
+
+  weapons?: boolean;
+  fireAims?: number;
+
+  wasm?: boolean;
+
+  shotgun?: boolean;
+
+  shotgunLead?: boolean;
+
+  laser?: boolean;
   log: boolean;
 };
+
+export const FIRE_AIMS = 6;
+export const ROCKET_REACH = 80;
+export const RELOAD_BUCKET = 8;
+
+export const JET_AIMS = 8;
+
+export const SHOTGUN_AIMS = 6;
+export const SHOTGUN_WALL_PX = 400;
+export const SHOTGUN_PASS_PX = 56;
+
+export const SHOTGUN_LEAD_CACHE = 200_000;
+export const SHOTGUN_WALL_CACHE = 20_000;
+
+export const SHOT_FLIGHT_TICKS = 36;
+
+export const FIRE_MAX_TICKS = MACRO_TICKS + SHOT_FLIGHT_TICKS;
+
+export const FAR_REACH = 640;
+export const FAR_AIMS = 4;
+
+export function blastReachPx(strength: number): number {
+  const s = Math.abs(strength);
+  return s < 1 ? 0 : 48 + (135 - 48) * (1 - 1 / s);
+}
 
 export const CORRIDOR_GRACE_TICKS = 40;
 
@@ -525,6 +770,76 @@ export const REJOIN_SPEED = 1.5;
 export const REJOIN_PX_MAX = 96;
 
 export const TELEPORT_PX = 64;
+
+let fastMoves = false;
+export function setFastMoves(on: boolean): void {
+  fastMoves = on;
+}
+export function fastMovesOn(): boolean {
+  return fastMoves;
+}
+export const FAST_MOVE_SLACK_PX = 16;
+export const EXIT_START_PX = 2;
+
+function rampAt(vx: number, vy: number): number {
+  const value = Math.hypot(vx, vy) * 50;
+  if (value < TUNING.velrampStart) return 1;
+  return 1 / Math.pow(TUNING.velrampCurvature, (value - TUNING.velrampStart) / TUNING.velrampRange);
+}
+
+function speedupBoost(sp: { force: number; maxSpeed: number; type: number }, speed: number): number {
+  if (sp.type === TILE_SPEED_BOOST_OLD) {
+    if (sp.force === 255 && sp.maxSpeed !== 0) return Math.trunc(sp.maxSpeed / 5);
+    return sp.force + 1;
+  }
+  if (sp.type === TILE_SPEED_BOOST) return Math.max(sp.force, speed) + 1;
+  return 0;
+}
+
+export function teleportMove(col: Collision | null, wasX: number, wasY: number, x: number, y: number, vx0: number, vy0: number, vx1: number, vy1: number, fast = fastMoves): boolean {
+  const dx = Math.abs(x - wasX);
+  const dy = Math.abs(y - wasY);
+  if (dx <= TELEPORT_PX && dy <= TELEPORT_PX) return false;
+  if (!fast) return true;
+  let ax = Math.max(Math.abs(vx0), Math.abs(vx1)) + FAST_MOVE_SLACK_PX;
+  let ay = Math.max(Math.abs(vy0), Math.abs(vy1)) + FAST_MOVE_SLACK_PX;
+  if (dx > ax || dy > ay) {
+
+    const sp = col === null ? null : col.speedupAt(col.getMapIndex({ x: wasX, y: wasY }));
+    const boost = sp === null ? 0 : speedupBoost(sp, Math.hypot(vx0, vy0));
+    if (sp === null || boost === 0) return true;
+    ax += Math.abs(sp.dirX) * boost;
+    ay += Math.abs(sp.dirY) * boost;
+    if (dx > ax || dy > ay) return true;
+  }
+  if (col === null) return false;
+
+  const sx = x - vx1 * rampAt(vx1, vy1);
+  const sy = y - vy1;
+  const tx = Math.floor(sx / TILE);
+  const ty = Math.floor(sy / TILE);
+  if (tx < 0 || ty < 0 || tx >= col.width || ty >= col.height) return false;
+  const t = col.teleTypeAtIndex(ty * col.width + tx);
+  if (t !== TILE_TELEOUT && t !== TILE_TELECHECKOUT) return false;
+  if (Math.abs(sx - (tx * TILE + TILE / 2)) > EXIT_START_PX || Math.abs(sy - (ty * TILE + TILE / 2)) > EXIT_START_PX) return false;
+
+  return Math.abs(sx - wasX) > EXIT_START_PX || Math.abs(sy - wasY) > EXIT_START_PX;
+}
+
+export const wasmSoloStats = { refused: 0 };
+
+const WASM_TS = -2;
+const SCAN_PRUNED = 0;
+const SCAN_GOAL = 1;
+const SCAN_FULL = 2;
+const SCAN_SHORT = 3;
+const SOLO_PLAY_SUMMARY_STEP = 2 * WASM_SUMMARY_FIELDS;
+
+const BEST_KEYS_FIRST = 1024;
+const BEST_KEYS_OTHER = 16;
+
+const THAW_WAIT_MAX_TICKS = 300;
+const LYING_STILL_TICKS = 10;
 
 export const DEFAULT_SEARCH: PathSearchOpts = {
   maxNodes: 300_000,
@@ -556,6 +871,8 @@ export type Route = {
 
   inputs: PlayerInput[];
   states: Float64Array;
+
+  stride: number;
   expanded: number;
   nodes: number;
   ms: number;
@@ -572,6 +889,130 @@ export type Route = {
 
 const KEY_CELLS = 2048;
 
+export const NINJA_KEY_FIELDS = 8;
+export const NINJA_KEY_BUCKET = 50;
+
+const NINJA_NONE_SIG = new Array<number>(NINJA_KEY_FIELDS).fill(0).join(",");
+export function ninjaKeyInto(buf: Float64Array, o: number, nj: number, out: Int32Array, at = 0): void {
+  const held = buf[o + FLAT_WEAPON] === WEAPON_NINJA;
+  if (!held) {
+    for (let i = 0; i < NINJA_KEY_FIELDS; i++) out[at + i] = 0;
+    return;
+  }
+  const act = buf[o + nj + NINJA_FLAT_ACTIVATION_TICK];
+  const move = buf[o + nj + NINJA_FLAT_MOVE_TIME];
+  const dashing = move > 0;
+  const rem = NINJA_DURATION_TICKS - (buf[o + FLAT_TICK] - act);
+  out[at] = 1;
+  out[at + 1] = buf[o + nj + NINJA_FLAT_LAST_WEAPON];
+  out[at + 2] = dashing ? move : 0;
+  out[at + 3] = dashing ? Math.round(Math.atan2(buf[o + nj + NINJA_FLAT_DIR_Y], buf[o + nj + NINJA_FLAT_DIR_X]) * 32) : 0;
+  out[at + 4] = dashing ? buf[o + nj + NINJA_FLAT_OLD_VEL] : 0;
+  out[at + 5] = dashing && (buf[o + nj + NINJA_FLAT_HIT_0] !== 0 || buf[o + nj + NINJA_FLAT_HIT_0 + 1] !== 0 || buf[o + nj + NINJA_FLAT_HIT_0 + 2] !== 0 || buf[o + nj + NINJA_FLAT_HIT_0 + 3] !== 0) ? 1 : 0;
+  out[at + 6] = Math.max(0, Math.min(64, buf[o + FLAT_RELOAD]));
+  out[at + 7] = act === NINJA_SHIELD_TICK || rem < 0 ? 0 : 1 + Math.floor(rem / NINJA_KEY_BUCKET);
+}
+
+const NUM_KEY_MAP_KEEP = 1 << 16;
+
+type BestMap = { get(k: number): number | undefined; set(k: number, v: number): unknown; clear(): void };
+
+export class NumKeyMap implements BestMap {
+  private keys: Float64Array;
+  private vals: Float64Array;
+  private used: Uint8Array;
+  private mask: number;
+  private count = 0;
+  private nanVal: number | undefined = undefined;
+  private readonly firstCap: number;
+
+  constructor(capacity = 1024) {
+    let cap = 16;
+    while (cap < capacity * 2) cap *= 2;
+    this.firstCap = cap;
+    this.keys = new Float64Array(cap);
+    this.vals = new Float64Array(cap);
+    this.used = new Uint8Array(cap);
+    this.mask = cap - 1;
+  }
+
+  get size(): number {
+    return this.count + (this.nanVal === undefined ? 0 : 1);
+  }
+
+  private slot(k: number): number {
+    const lo = k >>> 0;
+    const hi = Math.floor(k / 4294967296) | 0;
+    let h = Math.imul(lo ^ Math.imul(hi, 0x9e3779b1), 0x85ebca6b);
+    h ^= h >>> 15;
+    h = Math.imul(h, 0xc2b2ae35);
+    h ^= h >>> 13;
+    return h & this.mask;
+  }
+
+  get(k: number): number | undefined {
+    if (k !== k) return this.nanVal;
+    const keys = this.keys;
+    const used = this.used;
+    const mask = this.mask;
+    for (let i = this.slot(k); ; i = (i + 1) & mask) {
+      if (used[i] === 0) return undefined;
+      if (keys[i] === k) return this.vals[i];
+    }
+  }
+
+  set(k: number, v: number): this {
+    if (k !== k) {
+      this.nanVal = v;
+      return this;
+    }
+    const keys = this.keys;
+    const used = this.used;
+    const mask = this.mask;
+    let i = this.slot(k);
+    for (; used[i] === 1; i = (i + 1) & mask) {
+      if (keys[i] === k) {
+        this.vals[i] = v;
+        return this;
+      }
+    }
+    used[i] = 1;
+    keys[i] = k;
+    this.vals[i] = v;
+    if (++this.count * 2 > mask + 1) this.rehash((mask + 1) * 2);
+    return this;
+  }
+
+  clear(): void {
+    if (this.mask + 1 > NUM_KEY_MAP_KEEP) {
+      this.keys = new Float64Array(this.firstCap);
+      this.vals = new Float64Array(this.firstCap);
+      this.used = new Uint8Array(this.firstCap);
+      this.mask = this.firstCap - 1;
+    } else if (this.count > 0) this.used.fill(0);
+    this.count = 0;
+    this.nanVal = undefined;
+  }
+
+  private rehash(cap: number): void {
+    const keys = this.keys;
+    const vals = this.vals;
+    const used = this.used;
+    this.keys = new Float64Array(cap);
+    this.vals = new Float64Array(cap);
+    this.used = new Uint8Array(cap);
+    this.mask = cap - 1;
+    for (let j = 0; j < used.length; j++) {
+      if (used[j] === 0) continue;
+      let i = this.slot(keys[j]);
+      while (this.used[i] === 1) i = (i + 1) & this.mask;
+      this.used[i] = 1;
+      this.keys[i] = keys[j];
+      this.vals[i] = vals[j];
+    }
+  }
+}
+
 export class PathSearcher {
   readonly col: Collision;
   readonly goal: PathGoal;
@@ -581,6 +1022,9 @@ export class PathSearcher {
   private restSim: SimWorld | null = null;
   private readonly core: CharacterCore;
   private readonly field: Float64Array;
+
+  private readonly fieldOpen: Float64Array | null;
+  private readonly openDoor: number;
   private readonly nearU: Uint8Array;
 
   private readonly fallU: Uint8Array | null;
@@ -591,7 +1035,10 @@ export class PathSearcher {
   private readonly cellY0: number;
   private readonly anchorCache = new Map<number, number[]>();
   private readonly P: number;
+
+  private readonly S: number;
   private readonly W: number;
+  private readonly nodeCap: number;
 
   private cap = 0;
   private pool = new Float64Array(0);
@@ -602,9 +1049,26 @@ export class PathSearcher {
   private depthArr = new Int32Array(0);
   private readonly heap = new MinHeap(1024);
   private nNodes = 0;
-  private readonly best = new Map<number, number>();
+  private readonly best: BestMap;
 
-  private readonly bestEndless = new Map<number, number>();
+  private readonly bestEndless: BestMap;
+
+  private readonly bestBySwitches = new Map<number, [BestMap, BestMap]>();
+  private readonly buttons: boolean;
+
+  private readonly ninjaAt: number;
+  private readonly bestByNinja = new Map<BestMap, Map<string, BestMap>>();
+  private readonly ninjaFlat: Float64Array;
+  private readonly ninjaOut = new Int32Array(NINJA_KEY_FIELDS);
+
+  private readonly wpn: boolean;
+
+  private readonly telegun: boolean;
+
+  private readonly shotgun: boolean;
+  private readonly laser: boolean;
+  private readonly bestByWeapons = new Map<number, [BestMap, BestMap]>();
+  private readonly aimCache = new Map<number, number[]>();
   private readonly inp: PlayerInput = emptyInput();
   private readonly prevInp: PlayerInput = emptyInput();
   private readonly waitInp: PlayerInput = emptyInput();
@@ -614,11 +1078,15 @@ export class PathSearcher {
   private edgePen = 0;
   simTicks = 0;
 
+  outOfStates = false;
+
+  stoppedBy: Route["stopped"] = undefined;
+
   totalSim = 0;
   totalMs = 0;
   runs = 0;
 
-  private rj: { states: Float64Array; total: number; grid: Map<number, number[]>; px: number; speed: number; reach: number } | null = null;
+  private rj: { states: Float64Array; total: number; grid: Map<number, number[]>; px: number; speed: number; reach: number; weapons: boolean } | null = null;
   private goalExtra = 0;
   private rejoinIdx = -1;
   private readonly regionAround: { tx: number; ty: number };
@@ -631,6 +1099,19 @@ export class PathSearcher {
   private rootTick = 0;
 
   private segFieldAtMost: number | null = null;
+
+  private wsolo: WasmSoloWorld | null = null;
+  private goalTable: ZoneTable | null = null;
+
+  private readonly typedKeys: boolean;
+
+  wasmRefused = false;
+  wasmEdges = 0;
+  wasmFallbacks = 0;
+
+  get flatStride(): number {
+    return this.S;
+  }
 
   constructor(col: Collision, goal: PathGoal, opts: Partial<PathSearchOpts>, regionAround: { tx: number; ty: number }) {
     this.col = col;
@@ -645,7 +1126,17 @@ export class PathSearcher {
     this.TW = col.width;
     this.TH = col.height;
     this.P = this.o.particles;
-    this.W = FLAT_STRIDE * this.P;
+    this.S = this.sim.flatStride;
+    this.W = this.S * this.P;
+    this.buttons = col.switchButtonNumbers.length > 0;
+    this.ninjaAt = ninjaFlatOffsetOf(col);
+    this.ninjaFlat = new Float64Array(this.ninjaAt >= 0 ? this.S : 0);
+    this.shotgun = this.o.shotgun === true && !laserOrderOpen(col);
+    this.laser = this.o.laser === true && !laserOrderOpen(col);
+    this.wpn = this.o.weapons === true && !this.o.gores && (this.o.pickups ?? false) && (mapHasWeapons(col) || (this.shotgun && mapHasShotgun(col)) || (this.laser && mapHasLaser(col)));
+    this.telegun = telegunInPlay(col);
+
+    this.nodeCap = Math.max(1, Math.floor((this.o.maxNodes * FLAT_STRIDE) / this.S));
     this.scratch = new Float64Array(this.W);
     this.goalAt = new Int32Array(this.P);
     const m = this.o.regionMargin;
@@ -660,9 +1151,33 @@ export class PathSearcher {
 
     this.nearU = unfreezeNearOf(col);
     this.field = fieldOf(col, goal, this.o.v, this.o.gores);
+    this.fieldOpen = goal.fieldOpen?.field ?? null;
+    this.openDoor = goal.fieldOpen?.door ?? -1;
     this.fallU = this.o.gores ? unfreezeBelowOf(col) : null;
     this.trap = trapFreezeOf(col);
-    this.cor = this.o.corridor ? buildCorridor(this.o.corridor) : null;
+    this.cor = this.o.corridor ? buildCorridor(this.o.corridor, this.S) : null;
+
+    if (this.o.wasm === true && this.P === 1 && !this.wpn && goal.fieldOpen === undefined) {
+      try {
+        this.wsolo = wasmSoloWorldOf(col, this.o.pickups ?? this.o.gores);
+      } catch (e) {
+
+        if (e instanceof WebAssembly.RuntimeError) wasmMapForget(col);
+        this.wsolo = null;
+        this.wasmRefused = true;
+        wasmSoloStats.refused++;
+        if (wasmSoloStats.refused === 1) console.error(`pathfind: PathSearchOpts.wasm is on and no module could be had (${e instanceof Error ? e.message : String(e)}): the TS core plays (said once a process)`);
+      }
+    }
+    if (this.wsolo !== null) this.goalTable = zoneTableOf(goal.zone);
+
+    this.typedKeys = this.wsolo !== null;
+    this.best = this.newBest(BEST_KEYS_FIRST);
+    this.bestEndless = this.newBest(BEST_KEYS_OTHER);
+  }
+
+  private newBest(capacity = BEST_KEYS_OTHER): BestMap {
+    return this.typedKeys ? new NumKeyMap(capacity) : new Map<number, number>();
   }
 
   withOpts(opts: Partial<PathSearchOpts>): PathSearcher {
@@ -670,16 +1185,22 @@ export class PathSearcher {
   }
 
   fieldAt(px: number, py: number): number {
+
+    return this.fieldAtWith(px, py, this.fieldOpen !== null && !this.sim.switchActive(0, this.openDoor));
+  }
+
+  fieldAtWith(px: number, py: number, open: boolean): number {
     const tx = Math.floor(px / TILE);
     const ty = Math.floor(py / TILE);
     if (tx < 0 || ty < 0 || tx >= this.TW || ty >= this.TH) return Infinity;
-    let v = this.field[ty * this.TW + tx];
+    const field = open && this.fieldOpen !== null ? this.fieldOpen : this.field;
+    let v = field[ty * this.TW + tx];
     if (!Number.isFinite(v)) {
       for (let oy = -1; oy <= 1; oy++) {
         for (let ox = -1; ox <= 1; ox++) {
           const nx = tx + ox;
           const ny = ty + oy;
-          if (nx >= 0 && ny >= 0 && nx < this.TW && ny < this.TH) v = Math.min(v, this.field[ny * this.TW + nx] + TILE / this.o.v);
+          if (nx >= 0 && ny >= 0 && nx < this.TW && ny < this.TH) v = Math.min(v, field[ny * this.TW + nx] + TILE / this.o.v);
         }
       }
     }
@@ -701,10 +1222,49 @@ export class PathSearcher {
   atGoal(w: SimWorld): boolean {
     const c = w.coreOf(0);
     if (c === undefined || !w.isAlive(0)) return false;
-    return goalReached(this.col, this.goal, c.pos.x, c.pos.y, c.vel.x, w.freezeTicksOf(0) > 0);
+    return goalReached(this.col, this.goal, c.pos.x, c.pos.y, c.vel.x, w.freezeTicksOf(0) > 0, c.vel.y);
   }
 
-  private bestOf(): Map<number, number> {
+  private bestOf(): BestMap {
+    const base = this.bestOfBase();
+    if (this.ninjaAt < 0) return base;
+
+    let sig = NINJA_NONE_SIG;
+    if (this.sim.activeWeaponOf(0) === WEAPON_NINJA) {
+      this.sim.saveFlat(0, this.ninjaFlat, 0, this.S);
+      ninjaKeyInto(this.ninjaFlat, 0, this.ninjaAt, this.ninjaOut);
+      sig = this.ninjaOut.join(",");
+    }
+    let per = this.bestByNinja.get(base);
+    if (per === undefined) this.bestByNinja.set(base, (per = new Map()));
+    let m = per.get(sig);
+    if (m === undefined) per.set(sig, (m = this.newBest()));
+    return m;
+  }
+
+  ninjaKeyOfState(st: Float64Array, off = 0): string {
+    if (this.ninjaAt < 0) return "";
+    const out = new Int32Array(NINJA_KEY_FIELDS);
+    ninjaKeyInto(st, off, this.ninjaAt, out);
+    return out.join(",");
+  }
+
+  private bestOfBase(): BestMap {
+    if (this.wpn) {
+
+      const reload = Math.min(63, Math.ceil(this.sim.reloadOf(0) / RELOAD_BUCKET));
+
+      const sig = (this.buttons ? this.sim.switchSignature(0) * 2048 : 0) + (this.sim.activeWeaponOf(0) & 7) * 256 + (this.core.jetpack ? 128 : 0) + ((this.sim.weaponBitsOf(0) >> WEAPON_GRENADE) & 1) * 64 + reload + (this.shotgun ? ((this.sim.weaponBitsOf(0) >> WEAPON_SHOTGUN) & 1) * 2 ** 43 : 0) + (this.telegun ? this.sim.telegunOf(0) * 2 ** 44 : 0) + (this.laser ? ((this.sim.weaponBitsOf(0) >> WEAPON_LASER) & 1) * 2 ** 48 : 0);
+      let pair = this.bestByWeapons.get(sig);
+      if (pair === undefined) this.bestByWeapons.set(sig, (pair = [this.newBest(), this.newBest()]));
+      return this.core.endlessJump ? pair[1] : pair[0];
+    }
+    if (this.buttons) {
+      const sig = this.sim.switchSignature(0);
+      let pair = this.bestBySwitches.get(sig);
+      if (pair === undefined) this.bestBySwitches.set(sig, (pair = [this.newBest(), this.newBest()]));
+      return this.core.endlessJump ? pair[1] : pair[0];
+    }
     return this.core.endlessJump ? this.bestEndless : this.best;
   }
 
@@ -725,9 +1285,29 @@ export class PathSearcher {
     return (((((((cx * KEY_CELLS + cy) * 128 + vxb) * 128 + vyb) * 4 + hp) * 1024 + anc) * 4 + jb) * 8) + fz;
   }
 
+  private bucketOf(): number {
+    const c = this.core;
+    const hs = c.hookState;
+    return (((Math.trunc(c.pos.y / TILE) * this.TW + Math.trunc(c.pos.x / TILE)) * 2 + ((c.jumped >> 1) & 1)) * 3 + (hs === HOOK_GRABBED ? 2 : hs === HOOK_FLYING ? 1 : 0)) * 2 + (c.endlessJump ? 1 : 0);
+  }
+
+  private bucketCount(buckets: Map<number, Map<number, number>>, add: boolean): number {
+    const sig = this.buttons ? this.sim.switchSignature(0) : 0;
+    let m = buckets.get(sig);
+    if (m === undefined) buckets.set(sig, (m = new Map()));
+    const b = this.bucketOf();
+    const k = m.get(b) ?? 0;
+    if (add) m.set(b, k + 1);
+    return k;
+  }
+
   keyOfState(st: Float64Array, off = 0): number {
-    this.sim.loadFlat(0, st, off);
+    this.sim.loadFlat(0, st, off, this.S);
     return this.keyOf();
+  }
+
+  anchorSpec(): { maxAnchors: number; spread: boolean } {
+    return { maxAnchors: this.o.maxAnchors, spread: this.o.anchorOrder !== "progress" };
   }
 
   anchorsFrom(x: number, y: number): number[] {
@@ -737,14 +1317,33 @@ export class PathSearcher {
     const groups: { tile: number; angs: number[] }[] = [];
     const reach = TUNING.hookLength - 4;
     const progress = this.o.anchorOrder === "progress";
+
+    const rays = this.liveWasm() !== null ? this.hookRaysWasm(x, y, reach) : null;
     for (let i = 0; i < THROW_DIRS; i++) {
-      const r = this.col.intersectLineHook({ x: x + ANG_X[i] * 42, y: y + ANG_Y[i] * 42 }, { x: x + ANG_X[i] * reach, y: y + ANG_Y[i] * reach });
-      if (r.collision === 0 || (r.collision & CFLAG_NOHOOK) !== 0) continue;
-      if (progress) {
-        HOLD_X[i] = r.outBeforePos.x;
-        HOLD_Y[i] = r.outBeforePos.y;
+      let hitX: number;
+      let hitY: number;
+      if (rays !== null) {
+        const o = rays.at + SOLO_RAY_FIELDS * i;
+        const collision = rays.m[o];
+        if (collision === 0 || (collision & CFLAG_NOHOOK) !== 0) continue;
+        hitX = rays.m[o + 1];
+        hitY = rays.m[o + 2];
+        if (progress) {
+          const r = this.col.intersectLineHook({ x: x + ANG_X[i] * SOLO_RAY_START_PX, y: y + ANG_Y[i] * SOLO_RAY_START_PX }, { x: x + ANG_X[i] * reach, y: y + ANG_Y[i] * reach });
+          HOLD_X[i] = r.outBeforePos.x;
+          HOLD_Y[i] = r.outBeforePos.y;
+        }
+      } else {
+        const r = this.col.intersectLineHook({ x: x + ANG_X[i] * SOLO_RAY_START_PX, y: y + ANG_Y[i] * SOLO_RAY_START_PX }, { x: x + ANG_X[i] * reach, y: y + ANG_Y[i] * reach });
+        if (r.collision === 0 || (r.collision & CFLAG_NOHOOK) !== 0) continue;
+        if (progress) {
+          HOLD_X[i] = r.outBeforePos.x;
+          HOLD_Y[i] = r.outBeforePos.y;
+        }
+        hitX = r.outPos.x;
+        hitY = r.outPos.y;
       }
-      const tile = Math.trunc(r.outPos.y / TILE) * this.TW + Math.trunc(r.outPos.x / TILE);
+      const tile = Math.trunc(hitY / TILE) * this.TW + Math.trunc(hitX / TILE);
       const g = groups.find((q) => q.tile === tile);
       if (g !== undefined) g.angs.push(i);
       else groups.push({ tile, angs: [i] });
@@ -771,8 +1370,19 @@ export class PathSearcher {
     return out;
   }
 
+  private hookRaysWasm(x: number, y: number, reach: number): { m: Float64Array; at: number } | null {
+    const ws = this.wsolo as WasmSoloWorld;
+    try {
+      const at = ws.hookRays(x, y, reach);
+      return { m: ws.mem(), at };
+    } catch (e) {
+      this.wasmTrapped(e);
+      return null;
+    }
+  }
+
   macrosAt(st: Float64Array, off: number, out: number[]): number[] {
-    this.sim.loadFlat(0, st, off);
+    this.sim.loadFlat(0, st, off, this.S);
     return this.macrosHere(out);
   }
 
@@ -798,6 +1408,196 @@ export class PathSearcher {
       const jumps = this.o.throwJump && canJump ? 1 : 0;
       for (const a of this.anchorsFrom(c.pos.x, c.pos.y)) for (let dir = -1; dir <= 1; dir++) for (let jump = 0; jump <= jumps; jump++) out.push(encodeMacro({ dir, jump, hook: 2, ang: a }));
     }
+
+    if (this.wpn) {
+      const hook = attached ? 1 : 0;
+      const active = this.sim.activeWeaponOf(0);
+      const bits = this.sim.weaponBitsOf(0);
+      const ready = this.sim.reloadOf(0) === 0;
+      if ((bits & (1 << WEAPON_GRENADE)) !== 0 && ready) {
+        if (active === WEAPON_GRENADE) {
+          for (const a of this.rocketAims(c.pos.x, c.pos.y)) for (let dir = -1; dir <= 1; dir++) for (let jump = 0; jump <= (canJump ? 1 : 0); jump++) out.push(encodeFire({ dir, jump, hook, ang: 0 }, WEAPON_GRENADE, a));
+          if (c.tuning.explosionStrength < 0) for (const a of this.farAims(c.pos.x, c.pos.y)) for (let dir = -1; dir <= 1; dir++) out.push(encodeFire({ dir, jump: 0, hook, ang: 0 }, WEAPON_GRENADE, a));
+        } else for (let dir = -1; dir <= 1; dir++) for (let jump = 0; jump <= (canJump ? 1 : 0); jump++) out.push(encodeArm({ dir, jump, hook, ang: 0 }, WEAPON_GRENADE));
+      }
+
+      if (this.shotgun && (bits & (1 << WEAPON_SHOTGUN)) !== 0 && ready) {
+        if (active === WEAPON_SHOTGUN && this.o.shotgunLead === true) {
+
+          const standing = grounded(this.col, c.pos.x, c.pos.y);
+          for (let jump = 0; jump <= (canJump ? 1 : 0); jump++) {
+            const vy = jump === 1 ? -(standing ? c.tuning.groundJumpImpulse : c.tuning.airJumpImpulse) : c.vel.y;
+            for (const a of this.shotgunLeadAims(c.pos.x, c.pos.y, c.vel.x, vy, standing && jump === 0)) for (let dir = -1; dir <= 1; dir++) out.push(encodeFire({ dir, jump, hook, ang: 0 }, WEAPON_SHOTGUN, a));
+          }
+        } else if (active === WEAPON_SHOTGUN) {
+          for (const a of this.shotgunAims(c.pos.x, c.pos.y)) for (let dir = -1; dir <= 1; dir++) for (let jump = 0; jump <= (canJump ? 1 : 0); jump++) out.push(encodeFire({ dir, jump, hook, ang: 0 }, WEAPON_SHOTGUN, a));
+        } else for (let dir = -1; dir <= 1; dir++) out.push(encodeArm({ dir, jump: 0, hook, ang: 0 }, WEAPON_SHOTGUN));
+      }
+
+      if (this.laser && (bits & (1 << WEAPON_LASER)) !== 0 && ready) {
+        if (active === WEAPON_LASER) {
+          if (this.o.shotgunLead === true) {
+            const standing = grounded(this.col, c.pos.x, c.pos.y);
+            for (let jump = 0; jump <= (canJump ? 1 : 0); jump++) {
+              const vy = jump === 1 ? -(standing ? c.tuning.groundJumpImpulse : c.tuning.airJumpImpulse) : c.vel.y;
+              for (const a of this.shotgunLeadAims(c.pos.x, c.pos.y, c.vel.x, vy, standing && jump === 0)) for (let dir = -1; dir <= 1; dir++) out.push(encodeFire({ dir, jump, hook, ang: 0 }, WEAPON_LASER, a));
+            }
+          } else for (const a of this.shotgunAims(c.pos.x, c.pos.y)) for (let dir = -1; dir <= 1; dir++) for (let jump = 0; jump <= (canJump ? 1 : 0); jump++) out.push(encodeFire({ dir, jump, hook, ang: 0 }, WEAPON_LASER, a));
+        } else for (let dir = -1; dir <= 1; dir++) out.push(encodeArm({ dir, jump: 0, hook, ang: 0 }, WEAPON_LASER));
+      }
+
+      if (c.jetpack) {
+        if (active === WEAPON_GUN) {
+          for (let a = 0; a < THROW_DIRS; a += THROW_DIRS / JET_AIMS) for (let dir = -1; dir <= 1; dir++) out.push(encodeFire({ dir, jump: 0, hook, ang: 0 }, WEAPON_GUN, a));
+        } else if (ready) for (let dir = -1; dir <= 1; dir++) for (let jump = 0; jump <= (canJump ? 1 : 0); jump++) out.push(encodeArm({ dir, jump, hook, ang: 0 }, WEAPON_GUN));
+      }
+    }
+    return out;
+  }
+
+  private readonly farCache = new Map<number, number[]>();
+  farAims(x: number, y: number): number[] {
+    const key = (x >> 3) * 8192 + (y >> 3);
+    const cached = this.farCache.get(key);
+    if (cached !== undefined) return cached;
+    const start = PHYSICAL_SIZE * 0.75;
+    const hit: number[] = [];
+    for (let i = 0; i < THROW_DIRS; i += 2) {
+      const r = this.col.intersectLine({ x: x + ANG_X[i] * start, y: y + ANG_Y[i] * start }, { x: x + ANG_X[i] * (start + FAR_REACH), y: y + ANG_Y[i] * (start + FAR_REACH) });
+      if (r.collision === 0) continue;
+      if (Math.hypot(r.outPos.x - x, r.outPos.y - y) <= start + ROCKET_REACH) continue;
+      hit.push(i);
+    }
+    const out: number[] = [];
+    for (let k = 0; k < Math.min(FAR_AIMS, hit.length); k++) out.push(hit[Math.floor((k * hit.length) / Math.min(FAR_AIMS, hit.length))]);
+    this.farCache.set(key, out);
+    return out;
+  }
+
+  private readonly shotgunCache = new Map<number, number[]>();
+  shotgunAims(x: number, y: number): number[] {
+    const key = (x >> 3) * 8192 + (y >> 3);
+    const cached = this.shotgunCache.get(key);
+    if (cached !== undefined) return cached;
+    const tuning = this.core.tuning;
+    const reach = tuning.laserReach;
+    const best = new Map<number, { a: number; pass: number }>();
+    for (let i = 0; i < THROW_DIRS; i += 2) {
+      const from = { x, y };
+      const r = this.col.intersectLine(from, { x: x + ANG_X[i] * reach, y: y + ANG_Y[i] * reach });
+      if (r.collision === 0) continue;
+      const d1 = Math.hypot(r.outBeforePos.x - x, r.outBeforePos.y - y);
+      if (d1 > SHOTGUN_WALL_PX) continue;
+      const pos = { x: r.outBeforePos.x, y: r.outBeforePos.y };
+      const vel = { x: ANG_X[i] * 4, y: ANG_Y[i] * 4 };
+      this.col.movePoint(pos, vel, 1.0, null);
+      const len = Math.hypot(vel.x, vel.y);
+      if (len === 0) continue;
+      const ux = vel.x / len;
+      const uy = vel.y / len;
+      const energy = reach - (d1 + tuning.laserBounceCost);
+      if (energy <= 0) continue;
+
+      const along = Math.max(0, Math.min(energy, (x - pos.x) * ux + (y - pos.y) * uy));
+      const nx = pos.x + ux * along;
+      const ny = pos.y + uy * along;
+      const pass = Math.hypot(nx - x, ny - y);
+      if (pass > SHOTGUN_PASS_PX || along === 0) continue;
+      if (this.col.intersectLine(pos, { x: nx, y: ny }).collision !== 0) continue;
+      const sector = (Math.round((Math.atan2(pos.y - y, pos.x - x) / (2 * Math.PI)) * 8) + 8) & 7;
+      const was = best.get(sector);
+      if (was === undefined || pass < was.pass) best.set(sector, { a: i, pass });
+    }
+    const out = [...best.values()].sort((p, q) => p.pass - q.pass || p.a - q.a).slice(0, SHOTGUN_AIMS).map((p) => p.a);
+    this.shotgunCache.set(key, out);
+    return out;
+  }
+
+  private readonly shotgunLeadCache = new Map<number, number[]>();
+  shotgunLeadAims(x: number, y: number, vx: number, vy: number, standing: boolean): number[] {
+    const kx = Math.max(-64, Math.min(63, Math.round(vx / 2))) + 64;
+    const ky = Math.max(-64, Math.min(63, Math.round(vy / 2))) + 64;
+    const key = ((((x >> 3) * 8192 + (y >> 3)) * 128 + kx) * 128 + ky) * 2 + (standing ? 1 : 0);
+    const cached = this.shotgunLeadCache.get(key);
+    if (cached !== undefined) return cached;
+    const tuning = this.core.tuning;
+    const lead = Math.floor((SERVER_TICK_SPEED * tuning.laserBounceDelay) / 1000);
+    const speed = Math.hypot(vx, vy) * 50;
+    const ramp = speed < tuning.velrampStart ? 1 : 1 / Math.pow(tuning.velrampCurvature, (speed - tuning.velrampStart) / tuning.velrampRange);
+    const px = x + vx * ramp * lead;
+    const py = standing && vy >= 0 ? y : y + vy * lead + (tuning.gravity * lead * (lead + 1)) / 2;
+    const walls = this.shotgunWalls(x, y);
+    const best = new Map<number, { a: number; pass: number }>();
+    for (let k = 0; k < walls.length; k += 6) {
+      const bx = walls[k + 1];
+      const by = walls[k + 2];
+      const ux = walls[k + 3];
+      const uy = walls[k + 4];
+      const along = Math.max(0, Math.min(walls[k + 5], (px - bx) * ux + (py - by) * uy));
+      if (along === 0) continue;
+      const nx = bx + ux * along;
+      const ny = by + uy * along;
+      const pass = Math.hypot(nx - px, ny - py);
+      if (pass > SHOTGUN_PASS_PX) continue;
+      if (this.col.intersectLine({ x: bx, y: by }, { x: nx, y: ny }).collision !== 0) continue;
+      const sector = (Math.round((Math.atan2(by - py, bx - px) / (2 * Math.PI)) * 8) + 8) & 7;
+      const was = best.get(sector);
+      if (was === undefined || pass < was.pass) best.set(sector, { a: walls[k], pass });
+    }
+    const out = [...best.values()].sort((p, q) => p.pass - q.pass || p.a - q.a).slice(0, SHOTGUN_AIMS).map((p) => p.a);
+    if (this.shotgunLeadCache.size >= SHOTGUN_LEAD_CACHE) this.shotgunLeadCache.clear();
+    this.shotgunLeadCache.set(key, out);
+    return out;
+  }
+
+  private readonly shotgunWallCache = new Map<number, Float64Array>();
+  private shotgunWalls(x: number, y: number): Float64Array {
+    const key = (x >> 3) * 8192 + (y >> 3);
+    const cached = this.shotgunWallCache.get(key);
+    if (cached !== undefined) return cached;
+    const tuning = this.core.tuning;
+    const reach = tuning.laserReach;
+    const found: number[] = [];
+    for (let i = 0; i < THROW_DIRS; i++) {
+      const r = this.col.intersectLine({ x, y }, { x: x + ANG_X[i] * reach, y: y + ANG_Y[i] * reach });
+      if (r.collision === 0) continue;
+      const d1 = Math.hypot(r.outBeforePos.x - x, r.outBeforePos.y - y);
+      const energy = reach - (d1 + tuning.laserBounceCost);
+      if (energy <= 0) continue;
+      const pos = { x: r.outBeforePos.x, y: r.outBeforePos.y };
+      const vel = { x: ANG_X[i] * 4, y: ANG_Y[i] * 4 };
+      this.col.movePoint(pos, vel, 1.0, null);
+      const len = Math.hypot(vel.x, vel.y);
+      if (len === 0) continue;
+      found.push(i, pos.x, pos.y, vel.x / len, vel.y / len, energy);
+    }
+    const out = Float64Array.from(found);
+    if (this.shotgunWallCache.size >= SHOTGUN_WALL_CACHE) this.shotgunWallCache.clear();
+    this.shotgunWallCache.set(key, out);
+    return out;
+  }
+
+  rocketAims(x: number, y: number): number[] {
+    const key = (x >> 3) * 8192 + (y >> 3);
+    const cached = this.aimCache.get(key);
+    if (cached !== undefined) return cached;
+    const start = PHYSICAL_SIZE * 0.75;
+    const best = new Map<number, { a: number; push: number }>();
+    const reach = blastReachPx(this.core.tuning.explosionStrength);
+    for (let i = 0; i < THROW_DIRS; i += 2) {
+      const r = this.col.intersectLine({ x: x + ANG_X[i] * start, y: y + ANG_Y[i] * start }, { x: x + ANG_X[i] * (start + ROCKET_REACH), y: y + ANG_Y[i] * (start + ROCKET_REACH) });
+      if (r.collision === 0) continue;
+      const dx = x - r.outPos.x;
+      const dy = y - r.outPos.y;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d > reach) continue;
+      const push = 1 - Math.min(1, Math.max(0, (d - 48) / (135 - 48)));
+      const sector = (Math.round((Math.atan2(dy, dx) / (2 * Math.PI)) * 8) + 8) & 7;
+      const was = best.get(sector);
+      if (was === undefined || push > was.push) best.set(sector, { a: i, push });
+    }
+    const out = [...best.values()].sort((p, q) => q.push - p.push || p.a - q.a).slice(0, this.o.fireAims ?? FIRE_AIMS).map((p) => p.a);
+    this.aimCache.set(key, out);
     return out;
   }
 
@@ -822,20 +1622,14 @@ export class PathSearcher {
     return Math.abs(c.vel.x) < 0.3 && Math.abs(c.vel.y) < 0.6 && (this.col.isAnyFreeze(c.pos.x, c.pos.y) || this.sim.isDeepFrozen(0));
   }
 
-  private goresEnds(frozen: boolean, wasX: number, wasY: number): boolean {
+  private goresEnds(frozen: boolean, wasX: number, wasY: number, wasVx: number, wasVy: number): boolean {
     const c = this.core;
-    if (this.teleported(wasX, wasY)) return true;
-    if (!frozen) return false;
-    const tx = Math.trunc(c.pos.x / TILE);
-    const ty = Math.trunc(c.pos.y / TILE);
-    if (tx < 0 || ty < 0 || tx >= this.TW || ty >= this.TH) return true;
-    const i = ty * this.TW + tx;
-    return this.nearU[i] === 0 && (this.fallU === null || this.fallU[i] === 0);
+    return this.goresEndsAt(frozen, c.pos.x, c.pos.y, wasX, wasY, wasVx, wasVy, c.vel.x, c.vel.y);
   }
 
-  private teleported(wasX: number, wasY: number): boolean {
+  private teleported(wasX: number, wasY: number, wasVx: number, wasVy: number): boolean {
     const c = this.core;
-    return Math.abs(c.pos.x - wasX) > TELEPORT_PX || Math.abs(c.pos.y - wasY) > TELEPORT_PX;
+    return teleportMove(this.col, wasX, wasY, c.pos.x, c.pos.y, wasVx, wasVy, c.vel.x, c.vel.y);
   }
 
   private clearancePenalty(): number {
@@ -866,7 +1660,7 @@ export class PathSearcher {
     if (at === null) return false;
     const sc = this.scratch;
     for (let j = 0; j < this.P; j++) {
-      const o = j * FLAT_STRIDE;
+      const o = j * this.S;
       if (sc[o + FLAT_FREEZE_LEFT] > 0 || !grounded(this.col, sc[o + FLAT_POS_X], sc[o + FLAT_POS_Y])) return false;
     }
     const f = this.fieldAt(sc[FLAT_POS_X], sc[FLAT_POS_Y]);
@@ -886,7 +1680,7 @@ export class PathSearcher {
     return true;
   }
 
-  setRejoin(route: Route | null, lo: number, hi: number, tol?: { px?: number; speed?: number }): void {
+  setRejoin(route: Route | null, lo: number, hi: number, tol?: { px?: number; speed?: number }, skip?: Uint8Array | null): void {
     if (route === null) {
       this.rj = null;
       return;
@@ -896,17 +1690,19 @@ export class PathSearcher {
 
     if (!(px >= 0 && px <= REJOIN_PX_MAX) || !(speed >= 0)) throw new Error(`rejoin tolerance px ${px}, speed ${speed}: px 0..${REJOIN_PX_MAX}, speed 0 or more`);
     const grid = new Map<number, number[]>();
-    const N = route.states.length / FLAT_STRIDE;
+    const N = route.states.length / this.S;
     hi = Math.min(hi, N - 1);
     for (let i = Math.max(0, lo); i <= hi; i++) {
-      const o = i * FLAT_STRIDE;
+
+      if (skip != null && skip[i] === 1) continue;
+      const o = i * this.S;
       const k = Math.trunc(route.states[o + FLAT_POS_X] / TILE) * 8192 + Math.trunc(route.states[o + FLAT_POS_Y] / TILE);
       let l = grid.get(k);
       if (l === undefined) grid.set(k, (l = []));
       l.push(i);
     }
 
-    this.rj = { states: route.states, total: N - 1, grid, px, speed, reach: Math.max(1, Math.ceil(px / TILE)) };
+    this.rj = { states: route.states, total: N - 1, grid, px, speed, reach: Math.max(1, Math.ceil(px / TILE)), weapons: skip != null };
   }
 
   private rejoinCost(): number {
@@ -918,6 +1714,8 @@ export class PathSearcher {
     const tx = Math.trunc(c.pos.x / TILE);
     const ty = Math.trunc(c.pos.y / TILE);
     const st = rj.states;
+    const wGot = rj.weapons ? this.sim.weaponBitsOf(0) : 0;
+    const jet = c.jetpack ? 1 : 0;
     let best = -1;
     const reach = rj.reach;
     for (let oy = -reach; oy <= reach; oy++) {
@@ -925,10 +1723,12 @@ export class PathSearcher {
         const l = rj.grid.get((tx + ox) * 8192 + ty + oy);
         if (l === undefined) continue;
         for (const i of l) {
-          const o = i * FLAT_STRIDE;
+          const o = i * this.S;
           if (Math.abs(st[o + FLAT_POS_X] - c.pos.x) > rj.px || Math.abs(st[o + FLAT_POS_Y] - c.pos.y) > rj.px) continue;
           if (Math.abs(st[o + FLAT_VEL_X] - c.vel.x) > rj.speed || Math.abs(st[o + FLAT_VEL_Y] - c.vel.y) > rj.speed) continue;
           if (st[o + FLAT_FREEZE_LEFT] > 0 !== fz) continue;
+
+          if (rj.weapons && (st[o + FLAT_WEAPON_GOT] !== wGot || st[o + FLAT_JETPACK] !== jet)) continue;
           const shs = st[o + FLAT_HOOK_STATE];
           if ((shs === HOOK_GRABBED || shs === HOOK_FLYING) !== hp) continue;
           const rem = rj.total - i;
@@ -971,7 +1771,7 @@ export class PathSearcher {
 
   private grow(need: number): void {
     if (need <= this.cap) return;
-    const cap = Math.min(this.o.maxNodes + 1, Math.max(need, this.cap * 2, 4096));
+    const cap = Math.min(this.nodeCap + 1, Math.max(need, this.cap * 2, 4096));
     const pool = new Float64Array(cap * this.W);
     pool.set(this.pool);
     this.pool = pool;
@@ -1001,19 +1801,24 @@ export class PathSearcher {
   private resync(): void {
     const sc = this.scratch;
     for (let j = 0; j < this.P; j++) {
-      const o = j * FLAT_STRIDE;
+      const o = j * this.S;
       if (sc[o + FLAT_FREEZE_LEFT] > 0 || !grounded(this.col, sc[o + FLAT_POS_X], sc[o + FLAT_POS_Y])) return;
     }
-    for (let j = 1; j < this.P; j++) sc.copyWithin(j * FLAT_STRIDE, 0, FLAT_STRIDE);
+    for (let j = 1; j < this.P; j++) sc.copyWithin(j * this.S, 0, this.S);
   }
 
-  private playEdge(n: number, code: number, prevCode: number, depth: number, g: number): number {
+  private playEdge(n: number, code: number, prevCode: number, depth: number, g: number, len = MACRO_TICKS): number {
     const { P, pool, sim, core, scratch, goalAt } = this;
     this.edgePen = 0;
     this.goalExtra = 0;
     this.goalHit = false;
     this.goalKind = 0;
     goalAt.fill(-1);
+    const ws = this.cor === null && this.rj === null && !(this.o.clearCost > 0) ? this.liveWasm() : null;
+    if (ws !== null) {
+      const t = this.playEdgeWasm(ws, n, code, len);
+      if (t !== WASM_TS) return t;
+    }
     if (this.cor !== null) this.edgeArmed = this.insideArr[n] === 1;
     const base = n * this.W;
     if (code === MACRO_WAIT) {
@@ -1021,54 +1826,72 @@ export class PathSearcher {
       const e = this.waitInp;
       let maxT = 0;
       for (let j = 0; j < P; j++) {
-        sim.loadFlat(0, pool, base + j * FLAT_STRIDE);
+        sim.loadFlat(0, pool, base + j * this.S, this.S);
+        if (this.wpn) {
+          sim.clearEntities();
+          sim.clearInputEdges(0, fireHeldAt(prevCode, MACRO_TICKS - 1) ? 1 : 0);
+        }
         let still = 0;
         let t = 0;
         while (sim.freezeTicksOf(0) > 0) {
-          if (t >= 300) return -1;
+          if (t >= THAW_WAIT_MAX_TICKS) return -1;
           const wasX = core.pos.x;
           const wasY = core.pos.y;
+          const wasVx = core.vel.x;
+          const wasVy = core.vel.y;
           sim.setInput(0, e);
           sim.step();
           this.simTicks++;
           t++;
           if (!sim.isAlive(0)) return -1;
-          if (this.o.gores && this.teleported(wasX, wasY)) return -1;
+          if (this.o.gores && this.teleported(wasX, wasY, wasVx, wasVy)) return -1;
           if (j === 0 && this.cor !== null && this.corridorOut(true)) return -1;
           if (this.lyingInFreeze()) {
-            if (++still > 10) return -1;
+            if (++still > LYING_STILL_TICKS) return -1;
           } else still = 0;
         }
         maxT = Math.max(maxT, t);
-        sim.saveFlat(0, scratch, j * FLAT_STRIDE);
+        sim.saveFlat(0, scratch, j * this.S, this.S);
       }
 
       if (maxT % 2 === 1) maxT++;
       for (let j = 0; j < P; j++) {
-        sim.loadFlat(0, scratch, j * FLAT_STRIDE);
-        const extra = maxT - (sim.tick - pool[base + j * FLAT_STRIDE + FLAT_TICK]);
+        sim.loadFlat(0, scratch, j * this.S, this.S);
+        const extra = maxT - (sim.tick - pool[base + j * this.S + FLAT_TICK]);
         for (let t = 0; t < extra; t++) {
           const wasX = core.pos.x;
           const wasY = core.pos.y;
+          const wasVx = core.vel.x;
+          const wasVy = core.vel.y;
           sim.setInput(0, e);
           sim.step();
           this.simTicks++;
           if (!sim.isAlive(0)) return -1;
-          if (this.o.gores && this.teleported(wasX, wasY)) return -1;
+          if (this.o.gores && this.teleported(wasX, wasY, wasVx, wasVy)) return -1;
           if (j === 0 && this.cor !== null && this.corridorOut(true)) return -1;
         }
         if (this.atGoal(sim)) goalAt[j] = maxT;
-        sim.saveFlat(0, scratch, j * FLAT_STRIDE);
+        sim.saveFlat(0, scratch, j * this.S, this.S);
       }
       this.goalHit = goalAt.every((v) => v >= 0);
       if (!this.goalHit) this.segmentEnd();
       return maxT;
     }
+
+    const firing = this.wpn && (code & FIRE_FLAG) !== 0;
+    let playedTicks = len;
     for (let j = 0; j < P; j++) {
-      sim.loadFlat(0, pool, base + j * FLAT_STRIDE);
+      sim.loadFlat(0, pool, base + j * this.S, this.S);
+      if (this.wpn) {
+        sim.clearEntities();
+        sim.clearInputEdges(0, fireHeldAt(prevCode, MACRO_TICKS - 1) ? 1 : 0);
+      }
       const dly = this.o.roots ? 0 : this.o.late ? Math.min(j, MACRO_TICKS - 1) : this.delay(j, depth);
       let startIdle = core.hookState === HOOK_IDLE;
-      for (let t = 0; t < MACRO_TICKS; t++) {
+
+      const ext = firing && P === 1;
+      let t = 0;
+      for (; t < len || (ext && t < len + SHOT_FLIGHT_TICKS && (sim.liveShotCount() > 0 || (t & 1) === 1)); t++) {
         let input: PlayerInput;
         if (t < dly) input = macroInput(prevCode, MACRO_TICKS - 1, false, this.prevInp);
         else {
@@ -1077,28 +1900,30 @@ export class PathSearcher {
         }
         const wasX = core.pos.x;
         const wasY = core.pos.y;
+        const wasVx = core.vel.x;
+        const wasVy = core.vel.y;
         sim.setInput(0, input);
         sim.step();
         this.simTicks++;
         if (!sim.isAlive(0)) return -1;
         const frozen = sim.freezeTicksOf(0) > 0;
-        if (this.o.gores && this.goresEnds(frozen, wasX, wasY)) return -1;
+        if (this.o.gores && this.goresEnds(frozen, wasX, wasY, wasVx, wasVy)) return -1;
         if (j === 0 && this.cor !== null && this.corridorOut(false)) return -1;
         if (j === 0 && this.o.clearCost > 0 && !frozen) this.edgePen += this.clearancePenalty();
-        if (goalAt[j] < 0 && goalReached(this.col, this.goal, core.pos.x, core.pos.y, core.vel.x, frozen)) {
+        if (goalAt[j] < 0 && goalReached(this.col, this.goal, core.pos.x, core.pos.y, core.vel.x, frozen, core.vel.y) && !(firing && (fireHeldAt(code, t - dly) || sim.liveShotCount() > 0))) {
           goalAt[j] = t + 1;
 
           if (P === 1) {
-            sim.saveFlat(0, scratch, 0);
+            sim.saveFlat(0, scratch, 0, this.S);
             this.goalHit = true;
             this.rejoinIdx = -1;
             return t + 1;
           }
         }
-        if (P === 1 && this.rj !== null && t % 2 === 1) {
+        if (P === 1 && this.rj !== null && t % 2 === 1 && !(firing && (fireHeldAt(code, t - dly) || sim.liveShotCount() > 0))) {
           const rc = this.rejoinCost();
           if (rc >= 0) {
-            sim.saveFlat(0, scratch, 0);
+            sim.saveFlat(0, scratch, 0, this.S);
             this.goalHit = true;
             this.goalKind = 1;
             this.goalExtra = rc;
@@ -1108,18 +1933,20 @@ export class PathSearcher {
       }
 
       if (sim.freezeTicksOf(0) > 140 && this.lyingInFreeze()) return -1;
+      if (firing && sim.liveShotCount() > 0) return -1;
+      playedTicks = t;
 
       if (j === 0 && P > 1 && goalAt[0] < 0 && !this.mayEnd()) {
         if (!this.inRegion()) return -1;
         const b = this.bestOf().get(this.keyOf());
-        if (b !== undefined && b <= g + MACRO_TICKS + Math.round(this.edgePen)) return -1;
+        if (b !== undefined && b <= g + len + Math.round(this.edgePen)) return -1;
       }
-      sim.saveFlat(0, scratch, j * FLAT_STRIDE);
+      sim.saveFlat(0, scratch, j * this.S, this.S);
     }
 
     const dev2 = this.o.dev * this.o.dev;
     for (let j = 1; j < P; j++) {
-      const o = j * FLAT_STRIDE;
+      const o = j * this.S;
       const dx = scratch[o + FLAT_POS_X] - scratch[FLAT_POS_X];
       const dy = scratch[o + FLAT_POS_Y] - scratch[FLAT_POS_Y];
       if (dx * dx + dy * dy > dev2) return -1;
@@ -1130,7 +1957,7 @@ export class PathSearcher {
     this.goalHit = goalAt.every((v) => v >= 0);
 
     if (!this.goalHit && P > 1 && this.rj !== null) {
-      sim.loadFlat(0, scratch, 0);
+      sim.loadFlat(0, scratch, 0, this.S);
       const rc = this.rejoinCost();
       if (rc >= 0) {
         this.goalHit = true;
@@ -1139,7 +1966,259 @@ export class PathSearcher {
       }
     }
     if (!this.goalHit) this.segmentEnd();
-    return MACRO_TICKS;
+    return firing && P === 1 ? playedTicks : len;
+  }
+
+  private liveWasm(): WasmSoloWorld | null {
+    const ws = this.wsolo;
+    if (ws !== null && ws.map.dead) this.wsolo = null;
+    return this.wsolo;
+  }
+
+  private wasmTrapped(e: unknown): void {
+    if (!(e instanceof WebAssembly.RuntimeError)) throw e;
+    wasmMapForget(this.col);
+    this.wsolo = null;
+  }
+
+  private playEdgeWasm(ws: WasmSoloWorld, n: number, code: number, len: number): number {
+    try {
+      const t = code === MACRO_WAIT ? this.waitWasm(ws, n * this.W) : this.macroWasm(ws, n * this.W, code, len);
+      if (t === WASM_TS) this.wasmFallbacks++;
+      else this.wasmEdges++;
+      return t;
+    } catch (e) {
+      this.wasmTrapped(e);
+      this.wasmFallbacks++;
+      return WASM_TS;
+    }
+  }
+
+  private scanTicks(m: Float64Array, at: number, step: number, len: number, played: number, x0: number, y0: number, vx0: number, vy0: number): number {
+    let wasX = x0;
+    let wasY = y0;
+    let wasVx = vx0;
+    let wasVy = vy0;
+    for (let t = 0; t < len; t++) {
+      if (t >= played) return t * 4 + SCAN_SHORT;
+      const o = at + t * step;
+      const x = m[o];
+      const y = m[o + 1];
+      if (m[o + 5] !== 1) return t * 4 + SCAN_PRUNED;
+      const frozen = m[o + 4] > 0;
+      if (this.o.gores && this.goresEndsAt(frozen, x, y, wasX, wasY, wasVx, wasVy, m[o + 2], m[o + 3])) return t * 4 + SCAN_PRUNED;
+      if (goalReachedTabled(this.col, this.goal, this.goalTable, x, y, m[o + 2], frozen, m[o + 3])) return t * 4 + SCAN_GOAL;
+      wasX = x;
+      wasY = y;
+      wasVx = m[o + 2];
+      wasVy = m[o + 3];
+    }
+    return len * 4 + SCAN_FULL;
+  }
+
+  private endEdge(r: number, len: number, m: Float64Array, endAt: number): number {
+    const t = r >> 2;
+    const kind = r & 3;
+    if (kind === SCAN_SHORT) throw new Error("PathSearcher.endEdge: a scan short of the edge's ticks (its caller plays the edge with the TS core)");
+    if (kind === SCAN_PRUNED) {
+      this.simTicks += t + 1;
+      return -1;
+    }
+    if (kind === SCAN_GOAL) {
+      this.simTicks += t + 1;
+      this.goalAt[0] = t + 1;
+      this.stateToScratch(m, endAt);
+      this.goalHit = true;
+      this.rejoinIdx = -1;
+      return t + 1;
+    }
+    this.simTicks += len;
+
+    if (m[endAt + FLAT_FREEZE_LEFT] > 140 && this.lyingInFreezeAt(m, endAt)) return -1;
+    this.stateToScratch(m, endAt);
+    this.segmentEnd();
+    return len;
+  }
+
+  private macroWasm(ws: WasmSoloWorld, base: number, code: number, len: number): number {
+    const pool = this.pool;
+
+    const startIdle = pool[base + FLAT_HOOK_STATE] === HOOK_IDLE;
+    ws.load(pool, base);
+    for (let t = 0; t < len; t++) ws.setInput(t, macroInput(code, t, startIdle, this.inp));
+    if (ws.play(len, false) < len) return WASM_TS;
+    let m = ws.mem();
+    const r = this.scanTicks(m, ws.summaryAt(0), SOLO_PLAY_SUMMARY_STEP, len, len, pool[base + FLAT_POS_X], pool[base + FLAT_POS_Y], pool[base + FLAT_VEL_X], pool[base + FLAT_VEL_Y]);
+    if ((r & 3) === SCAN_PRUNED) return this.endEdge(r, len, m, -1);
+    const t = r >> 2;
+    if ((r & 3) === SCAN_GOAL && t < len - 1) {
+      ws.reload();
+      if (ws.play(t + 1, false) < t + 1) return WASM_TS;
+    }
+    ws.save();
+    m = ws.mem();
+    return this.endEdge(r, len, m, ws.endAt());
+  }
+
+  private waitWasm(ws: WasmSoloWorld, base: number): number {
+    const pool = this.pool;
+    if (!(pool[base + FLAT_FREEZE_LEFT] > 0)) return WASM_TS;
+    const e = this.waitInp;
+    ws.load(pool, base);
+    for (let k = 0; k < SOLO_PLAY_CAP; k++) ws.setInput(k, e);
+    let m = ws.mem();
+    let wasX = pool[base + FLAT_POS_X];
+    let wasY = pool[base + FLAT_POS_Y];
+    let wasVx = pool[base + FLAT_VEL_X];
+    let wasVy = pool[base + FLAT_VEL_Y];
+    let t = 0;
+    let still = 0;
+    let end = -1;
+    while (end < 0) {
+
+      if (t >= THAW_WAIT_MAX_TICKS) {
+        this.simTicks += t;
+        return -1;
+      }
+      const want = Math.min(SOLO_PLAY_CAP, THAW_WAIT_MAX_TICKS - t);
+      if (ws.play(want, true) < want) return WASM_TS;
+      m = ws.mem();
+      for (let k = 0; k < want; k++) {
+        const o = ws.summaryAt(k);
+        t++;
+        if (this.waitTickEnds(m, o, wasX, wasY, wasVx, wasVy)) {
+          this.simTicks += t;
+          return -1;
+        }
+        const so = ws.stateAt(k);
+        if (this.lyingInFreezeAt(m, so)) {
+          if (++still > LYING_STILL_TICKS) {
+            this.simTicks += t;
+            return -1;
+          }
+        } else still = 0;
+        wasX = m[o];
+        wasY = m[o + 1];
+        wasVx = m[o + 2];
+        wasVy = m[o + 3];
+        if (!(m[o + 4] > 0)) {
+          end = so;
+          break;
+        }
+      }
+    }
+
+    let maxT = t;
+    if (maxT % 2 === 1) maxT++;
+    const extra = maxT - (m[end + FLAT_TICK] - pool[base + FLAT_TICK]);
+    let played = t;
+    if (extra > 0) {
+      if (extra > SOLO_PLAY_CAP) return WASM_TS;
+      ws.load(m, end);
+      if (ws.play(extra, true) < extra) return WASM_TS;
+      m = ws.mem();
+      for (let k = 0; k < extra; k++) {
+        const o = ws.summaryAt(k);
+        played++;
+        if (this.waitTickEnds(m, o, wasX, wasY, wasVx, wasVy)) {
+          this.simTicks += played;
+          return -1;
+        }
+        wasX = m[o];
+        wasY = m[o + 1];
+        wasVx = m[o + 2];
+        wasVy = m[o + 3];
+      }
+      end = ws.stateAt(extra - 1);
+    }
+    this.simTicks += played;
+    if (m[end + FLAT_ALIVE] === 1 && goalReachedTabled(this.col, this.goal, this.goalTable, m[end + FLAT_POS_X], m[end + FLAT_POS_Y], m[end + FLAT_VEL_X], m[end + FLAT_FREEZE_LEFT] > 0, m[end + FLAT_VEL_Y])) this.goalAt[0] = maxT;
+    this.stateToScratch(m, end);
+    this.goalHit = this.goalAt[0] >= 0;
+    if (!this.goalHit) this.segmentEnd();
+    return maxT;
+  }
+
+  private waitTickEnds(m: Float64Array, o: number, wasX: number, wasY: number, wasVx: number, wasVy: number): boolean {
+    if (m[o + 5] !== 1) return true;
+    return this.o.gores && teleportMove(this.col, wasX, wasY, m[o], m[o + 1], wasVx, wasVy, m[o + 2], m[o + 3]);
+  }
+
+  private batchWs: WasmSoloWorld | null = null;
+  private expandWasm(n: number, macros: readonly number[]): boolean {
+    this.batchWs = null;
+    const ws = this.liveWasm();
+    if (ws === null || this.cor !== null || this.rj !== null || this.o.clearCost > 0 || macros.length === 0 || macros.length > SOLO_EXPAND_CAP || macros[0] === MACRO_WAIT) return false;
+    try {
+      ws.stage(this.pool, n * this.W);
+      for (let k = 0; k < macros.length; k++) {
+        const code0 = macros[k];
+        const half = code0 >= HALF_FLAG;
+        ws.setMacro(k, half ? code0 - HALF_FLAG : code0, half ? HALF_TICKS : MACRO_TICKS);
+      }
+      ws.expand(macros.length);
+    } catch (e) {
+      this.wasmTrapped(e);
+      return false;
+    }
+    this.batchWs = ws;
+    return true;
+  }
+
+  private playEdgeBatched(n: number, k: number, code: number, prevCode: number, depth: number, g: number, len: number): number {
+    const ws = this.batchWs;
+    if (ws === null || ws !== this.liveWasm()) return this.playEdge(n, code, prevCode, depth, g, len);
+    let m = ws.mem();
+    const played = m[ws.playedAt(k)];
+    if (played < 0) return this.playEdge(n, code, prevCode, depth, g, len);
+    const pool = this.pool;
+    const base = n * this.W;
+    const r = this.scanTicks(m, ws.expandSummaryAt(k, 0), SOLO_SUMMARY, len, played, pool[base + FLAT_POS_X], pool[base + FLAT_POS_Y], pool[base + FLAT_VEL_X], pool[base + FLAT_VEL_Y]);
+
+    if ((r & 3) === SCAN_SHORT) return this.playEdge(n, code, prevCode, depth, g, len);
+    let endAt = ws.expandStateAt(k);
+    const t = r >> 2;
+    if ((r & 3) === SCAN_GOAL && t < len - 1) {
+      try {
+        const startIdle = pool[base + FLAT_HOOK_STATE] === HOOK_IDLE;
+        ws.load(pool, base);
+        for (let u = 0; u <= t; u++) ws.setInput(u, macroInput(code, u, startIdle, this.inp));
+        if (ws.play(t + 1, false) < t + 1) return this.playEdge(n, code, prevCode, depth, g, len);
+        ws.save();
+      } catch (e) {
+        this.wasmTrapped(e);
+        return this.playEdge(n, code, prevCode, depth, g, len);
+      }
+      m = ws.mem();
+      endAt = ws.endAt();
+    }
+
+    this.edgePen = 0;
+    this.goalExtra = 0;
+    this.goalHit = false;
+    this.goalKind = 0;
+    this.goalAt.fill(-1);
+    this.wasmEdges++;
+    return this.endEdge(r, len, m, endAt);
+  }
+
+  private goresEndsAt(frozen: boolean, x: number, y: number, wasX: number, wasY: number, wasVx: number, wasVy: number, vx: number, vy: number): boolean {
+    if (teleportMove(this.col, wasX, wasY, x, y, wasVx, wasVy, vx, vy)) return true;
+    if (!frozen) return false;
+    const tx = Math.trunc(x / TILE);
+    const ty = Math.trunc(y / TILE);
+    if (tx < 0 || ty < 0 || tx >= this.TW || ty >= this.TH) return true;
+    const i = ty * this.TW + tx;
+    return this.nearU[i] === 0 && (this.fallU === null || this.fallU[i] === 0);
+  }
+
+  private lyingInFreezeAt(m: Float64Array, at: number): boolean {
+    return Math.abs(m[at + FLAT_VEL_X]) < 0.3 && Math.abs(m[at + FLAT_VEL_Y]) < 0.6 && (this.col.isAnyFreeze(m[at + FLAT_POS_X], m[at + FLAT_POS_Y]) || m[at + FLAT_DEEP_FROZEN] === 1);
+  }
+
+  private stateToScratch(m: Float64Array, at: number): void {
+    const sc = this.scratch;
+    for (let k = 0; k < this.S; k++) sc[k] = m[at + k];
   }
 
   search(starts: Float64Array, rootPrevCode: number, nodeBudget?: number): Route | null {
@@ -1169,11 +2248,16 @@ export class PathSearcher {
   private *runGen(starts: Float64Array, rootPrevCode: number, nodeBudget: number | undefined, keep: number): Generator<number, Route[], void> {
     const t0 = performance.now();
     const { P, o, heap } = this;
-    const maxNodes = Math.min(o.maxNodes, nodeBudget ?? o.maxNodes);
+    const maxNodes = Math.min(this.nodeCap, nodeBudget ?? this.nodeCap);
 
     this.anchorCache.clear();
     this.best.clear();
     this.bestEndless.clear();
+    this.bestBySwitches.clear();
+    this.bestByWeapons.clear();
+    this.bestByNinja.clear();
+    this.aimCache.clear();
+    this.farCache.clear();
     heap.clear();
     this.nNodes = 0;
     this.simTicks = 0;
@@ -1183,11 +2267,18 @@ export class PathSearcher {
     let expanded = 0;
     let foundAtExp = 0;
     let stopped: Route["stopped"];
+    let dropped = false;
+    this.outOfStates = false;
     const add = (par: number, g: number, code: number, ticks: number, depth: number, src: Float64Array): number => {
       if (this.nNodes >= maxNodes) return -1;
       const n = this.nNodes++;
       this.grow(n + 1);
-      this.pool.set(src.subarray(0, this.W), n * this.W);
+
+      if (this.typedKeys) {
+        const pool = this.pool;
+        const at = n * this.W;
+        for (let k = 0; k < this.W; k++) pool[at + k] = src[k];
+      } else this.pool.set(src.subarray(0, this.W), n * this.W);
       this.gArr[n] = g;
       this.parent[n] = par;
       this.codeArr[n] = code;
@@ -1196,13 +2287,17 @@ export class PathSearcher {
       return n;
     };
     const root = add(-1, 0, rootPrevCode, 0, 0, starts);
-    this.sim.loadFlat(0, this.pool, 0);
+    this.sim.loadFlat(0, this.pool, 0, this.S);
     this.rootTick = this.sim.tick;
 
     if (this.cor !== null) this.insideArr[root] = 0;
     this.bestOf().set(this.keyOf(), 0);
     heap.push(root, o.w * this.h());
     const macros: number[] = [];
+    const bucketCap = o.bucketCap ?? 0;
+    const buckets = bucketCap > 0 ? new Map<number, Map<number, number>>() : null;
+
+    const pruneShare = o.pruneV !== undefined && o.pruneV > 0 ? Math.min(1, (o.pruneFieldV ?? o.v) / o.pruneV) : 1;
     let lastLog = t0;
     let iter = 0;
     let yielded = 0;
@@ -1215,11 +2310,15 @@ export class PathSearcher {
       const n = heap.pop();
       const g = this.gArr[n];
 
-      if (g + (fTop - g) / o.w >= goalG) continue;
+      if (g + ((fTop - g) / o.w) * pruneShare >= goalG) continue;
       if (goals.length > 0 && expanded - foundAtExp >= o.improveExpansions) break;
-      this.sim.loadFlat(0, this.pool, n * this.W);
+      this.sim.loadFlat(0, this.pool, n * this.W, this.S);
 
       if ((this.bestOf().get(this.keyOf()) ?? Infinity) < g) continue;
+      if (buckets !== null) {
+        if (this.bucketCount(buckets, false) >= bucketCap) continue;
+        this.bucketCount(buckets, true);
+      }
       if (expanded >= o.maxExpansions) {
         stopped = "expansions";
         break;
@@ -1236,12 +2335,23 @@ export class PathSearcher {
       const depth = this.depthArr[n];
       const prevCode = this.codeArr[n];
       this.macrosHere(macros);
-      for (const code of macros) {
-        const ticks = this.playEdge(n, code, prevCode, depth, g);
+      if (o.halfStep === true && macros[0] !== MACRO_WAIT) {
+        const c = this.core;
+        const attached = c.hookState === HOOK_GRABBED || c.hookState === HOOK_FLYING;
+        const dir = prevCode >= 0 ? decodeMacro(prevCode).dir : 0;
+        macros.push(HALF_FLAG + encodeMacro({ dir, jump: 0, hook: attached ? 1 : 0, ang: 0 }));
+      }
+
+      const batched = this.wsolo !== null && this.expandWasm(n, macros);
+      for (let mi = 0; mi < macros.length; mi++) {
+        const code0 = macros[mi];
+        const half = code0 >= HALF_FLAG;
+        const code = half ? code0 - HALF_FLAG : code0;
+        const ticks = batched ? this.playEdgeBatched(n, mi, code, prevCode, depth, g, half ? HALF_TICKS : MACRO_TICKS) : this.playEdge(n, code, prevCode, depth, g, half ? HALF_TICKS : MACRO_TICKS);
         if (ticks < 0) continue;
         if (this.o.late && P > 1) this.resync();
 
-        this.sim.loadFlat(0, this.scratch, 0);
+        this.sim.loadFlat(0, this.scratch, 0, this.S);
         if (!this.inRegion()) continue;
         const g2 = g + ticks + Math.round(this.edgePen);
         if (g2 >= goalG) continue;
@@ -1267,12 +2377,18 @@ export class PathSearcher {
         const k = this.keyOf();
         const seen = this.bestOf();
         const b = seen.get(k);
+
         if (b !== undefined && b <= g2) continue;
+
+        if (buckets !== null && this.bucketCount(buckets, false) >= bucketCap) continue;
         seen.set(k, g2);
         const hv = this.h();
         if (!Number.isFinite(hv)) continue;
         const m = add(n, g2, code, ticks, depth + 1, this.scratch);
-        if (m < 0) continue;
+        if (m < 0) {
+          dropped = true;
+          continue;
+        }
         if (this.cor !== null) this.insideArr[m] = this.edgeArmed ? 1 : 0;
         heap.push(m, g2 + o.w * hv);
       }
@@ -1282,6 +2398,8 @@ export class PathSearcher {
       }
     }
     const ms = performance.now() - t0;
+    this.outOfStates = goals.length === 0 && stopped === undefined && !dropped;
+    this.stoppedBy = stopped;
     this.totalSim += this.simTicks;
     this.totalMs += ms;
     this.runs++;
@@ -1306,18 +2424,18 @@ type CorridorGrid = { grid: Map<number, number[]>; cell: number; px2: number; gr
 
 const CORRIDOR_ROW = 1 << 16;
 
-function buildCorridor(c: NonNullable<PathSearchOpts["corridor"]>): CorridorGrid {
+function buildCorridor(c: NonNullable<PathSearchOpts["corridor"]>, stride: number): CorridorGrid {
   if (!(c.px > 0 && c.px < Infinity)) throw new Error(`corridor px ${c.px}: above 0`);
   const grace = c.graceTicks ?? CORRIDOR_GRACE_TICKS;
   if (!(grace >= 0)) throw new Error(`corridor graceTicks ${grace}: 0 or more`);
-  const N = Math.floor(c.states.length / FLAT_STRIDE);
+  const N = Math.floor(c.states.length / stride);
   const hi = Math.min(Math.floor(c.hi), N - 1);
   const lo = Math.max(0, Math.ceil(c.lo));
   if (!(lo <= hi)) throw new Error(`corridor states ${c.lo}..${c.hi} of ${N}: none`);
   const grid = new Map<number, number[]>();
   for (let i = lo; i <= hi; i++) {
-    const x = c.states[i * FLAT_STRIDE + FLAT_POS_X];
-    const y = c.states[i * FLAT_STRIDE + FLAT_POS_Y];
+    const x = c.states[i * stride + FLAT_POS_X];
+    const y = c.states[i * stride + FLAT_POS_Y];
     const k = Math.floor(x / c.px) * CORRIDOR_ROW + Math.floor(y / c.px);
     let l = grid.get(k);
     if (l === undefined) grid.set(k, (l = []));
@@ -1328,13 +2446,17 @@ function buildCorridor(c: NonNullable<PathSearchOpts["corridor"]>): CorridorGrid
   return { grid, cell: c.px, px2: c.px * c.px, grace };
 }
 
-export function replayProgram(sim: SimWorld, start: Float64Array, codes: readonly number[], edgeTicks: readonly number[]): Pick<Route, "ticks" | "codes" | "edgeTicks" | "inputs" | "states" | "freezes"> {
-  sim.loadFlat(0, start, 0);
+export function replayProgram(sim: SimWorld, start: Float64Array, codes: readonly number[], edgeTicks: readonly number[], live: Uint8Array | null = null): Pick<Route, "ticks" | "codes" | "edgeTicks" | "inputs" | "states" | "freezes" | "stride"> {
+  const S = sim.flatStride;
+  sim.loadFlat(0, start, 0, S);
+
+  if (sim.entityCount() > 0) sim.clearEntities();
+  sim.clearInputEdges(0);
   const core = sim.coreOf(0) as CharacterCore;
   const total = edgeTicks.reduce((a, b) => a + b, 0);
   const inputs: PlayerInput[] = [];
-  const states = new Float64Array((total + 1) * FLAT_STRIDE);
-  sim.saveFlat(0, states, 0);
+  const states = new Float64Array((total + 1) * S);
+  sim.saveFlat(0, states, 0, S);
   let ti = 0;
   let freezes = 0;
   let wasFrozen = sim.freezeTicksOf(0) > 0;
@@ -1346,36 +2468,41 @@ export function replayProgram(sim: SimWorld, start: Float64Array, codes: readonl
       sim.setInput(0, inp);
       sim.step();
       ti++;
-      sim.saveFlat(0, states, ti * FLAT_STRIDE);
+      sim.saveFlat(0, states, ti * S, S);
+      if (live !== null) live[ti] = sim.liveShotCount() > 0 ? 1 : 0;
       const fr = sim.freezeTicksOf(0) > 0;
       if (fr && !wasFrozen) freezes++;
       wasFrozen = fr;
     }
   }
-  return { ticks: inputs.length, codes: [...codes], edgeTicks: [...edgeTicks], inputs, states, freezes };
+  return { ticks: inputs.length, codes: [...codes], edgeTicks: [...edgeTicks], inputs, states, freezes, stride: S };
 }
 
-export function describeRoute(states: Float64Array): string {
-  const n = states.length / FLAT_STRIDE;
+export function shotLiveMask(codes: readonly number[], edgeTicks: readonly number[]): Uint8Array | null {
+  return codes.some((c) => c >= 0 && (c & FIRE_FLAG) !== 0) ? new Uint8Array(edgeTicks.reduce((a, b) => a + b, 0) + 1) : null;
+}
+
+export function describeRoute(states: Float64Array, stride = FLAT_STRIDE): string {
+  const n = states.length / stride;
   const parts: string[] = [];
   let was = false;
   for (let i = 0; i < n; i++) {
-    const o = i * FLAT_STRIDE;
+    const o = i * stride;
     const fz = states[o + FLAT_FREEZE_LEFT] > 0;
     const at = `(${Math.trunc(states[o + FLAT_POS_X] / TILE)},${Math.trunc(states[o + FLAT_POS_Y] / TILE)})`;
     if (fz && !was) parts.push(`freeze t${i} at ${at}`);
     if (!fz && was) parts.push(`thaw t${i} at ${at}`);
     was = fz;
   }
-  return `${parts.join(", ")}; ropes on ${ropeTiles(states).join(" ") || "none"}`;
+  return `${parts.join(", ")}; ropes on ${ropeTiles(states, stride).join(" ") || "none"}`;
 }
 
-export function ropeTiles(states: Float64Array): string[] {
-  const n = states.length / FLAT_STRIDE;
+export function ropeTiles(states: Float64Array, stride = FLAT_STRIDE): string[] {
+  const n = states.length / stride;
   const ropes: string[] = [];
   for (let i = 1; i < n; i++) {
-    const o = i * FLAT_STRIDE;
-    if (states[o + FLAT_HOOK_STATE] !== HOOK_GRABBED || states[o - FLAT_STRIDE + FLAT_HOOK_STATE] === HOOK_GRABBED) continue;
+    const o = i * stride;
+    if (states[o + FLAT_HOOK_STATE] !== HOOK_GRABBED || states[o - stride + FLAT_HOOK_STATE] === HOOK_GRABBED) continue;
     const tile = `(${Math.trunc(states[o + FLAT_HOOK_X] / TILE)},${Math.trunc(states[o + FLAT_HOOK_Y] / TILE)})`;
     if (!ropes.includes(tile)) ropes.push(tile);
   }
@@ -1415,16 +2542,17 @@ export type FollowOpts = {
 export const DEFAULT_FOLLOW: FollowOpts = { horizon: 30, offRoute: 120, nnMax: 40, replanNodes: 5000, maxReplans: 30, rejoin: true, aimThrows: false, keepTrack: false, lateCheck: false };
 
 export function grabPoints(route: Route): Float64Array {
+  const stride = route.stride;
   const n = route.inputs.length;
   const st = route.states;
   const out = new Float64Array(n * 2).fill(NaN);
   for (let i = 0; i < n; i++) {
-    if (route.inputs[i].hook !== 1 || st[i * FLAT_STRIDE + FLAT_HOOK_STATE] !== HOOK_IDLE) continue;
+    if (route.inputs[i].hook !== 1 || st[i * stride + FLAT_HOOK_STATE] !== HOOK_IDLE) continue;
     let j = i + 1;
-    while (j <= n && st[j * FLAT_STRIDE + FLAT_HOOK_STATE] === HOOK_FLYING) j++;
-    if (j > n || st[j * FLAT_STRIDE + FLAT_HOOK_STATE] !== HOOK_GRABBED) continue;
-    out[2 * i] = st[j * FLAT_STRIDE + FLAT_HOOK_X];
-    out[2 * i + 1] = st[j * FLAT_STRIDE + FLAT_HOOK_Y];
+    while (j <= n && st[j * stride + FLAT_HOOK_STATE] === HOOK_FLYING) j++;
+    if (j > n || st[j * stride + FLAT_HOOK_STATE] !== HOOK_GRABBED) continue;
+    out[2 * i] = st[j * stride + FLAT_HOOK_X];
+    out[2 * i + 1] = st[j * stride + FLAT_HOOK_Y];
   }
   return out;
 }
@@ -1457,8 +2585,10 @@ export class RouteFollower {
 
   private grabs: Float64Array | null = null;
   readonly searcher: PathSearcher;
+  private readonly S: number;
 
   constructor(searcher: PathSearcher, route: Route, opts: Partial<FollowOpts> = {}) {
+    this.S = flatStrideOf(searcher.col);
     this.searcher = searcher;
     this.route = route;
     this.o = { ...DEFAULT_FOLLOW, ...opts };
@@ -1476,7 +2606,7 @@ export class RouteFollower {
     const input = this.route.inputs[i];
     const g = this.grabs;
     if (g === null || Number.isNaN(g[2 * i])) return input;
-    const o = i * FLAT_STRIDE;
+    const o = i * this.S;
     const st = this.route.states;
     if (Math.abs(st[o + FLAT_POS_X] - x) <= AIM_SLACK_PX && Math.abs(st[o + FLAT_POS_Y] - y) <= AIM_SLACK_PX) return input;
     return aimed(input, x + vx / 2, y + vy / 2, g[2 * i], g[2 * i + 1], out);
@@ -1484,10 +2614,10 @@ export class RouteFollower {
 
   private rollCost(pred: Float64Array, a: number, late: PlayerInput | null): number {
     const cur = this.route;
-    const N = cur.states.length / FLAT_STRIDE;
+    const N = cur.states.length / this.S;
     const roll = this.roll;
     const core = roll.coreOf(0) as CharacterCore;
-    roll.loadFlat(0, pred, 0);
+    roll.loadFlat(0, pred, 0, this.S);
     let behind = 0;
     if (late !== null) {
       roll.setInput(0, late);
@@ -1503,17 +2633,17 @@ export class RouteFollower {
       roll.step();
       played++;
       if (!roll.isAlive(0)) return Infinity;
-      if (k % 3 === 2) along += trackDist(cur.states, Math.min(a + played, N - 1) * FLAT_STRIDE, core, roll.freezeTicksOf(0) > 0);
+      if (k % 3 === 2) along += trackDist(cur.states, Math.min(a + played, N - 1) * this.S, core, roll.freezeTicksOf(0) > 0);
       if (this.searcher.atGoal(roll)) break;
     }
-    let c = trackDist(cur.states, Math.min(a + played, N - 1) * FLAT_STRIDE, core, roll.freezeTicksOf(0) > 0) + along / 10;
+    let c = trackDist(cur.states, Math.min(a + played, N - 1) * this.S, core, roll.freezeTicksOf(0) > 0) + along / 10;
     if (roll.freezeTicksOf(0) > 0 && Math.abs(core.vel.x) < 0.3 && Math.abs(core.vel.y) < 0.6 && (this.searcher.col.isAnyFreeze(core.pos.x, core.pos.y) || roll.isDeepFrozen(0))) c += 1000;
     return c;
   }
 
   decide(pred: Float64Array, now: number): PlayerInput {
     const cur = this.route;
-    const N = cur.states.length / FLAT_STRIDE;
+    const N = cur.states.length / this.S;
     const roll = this.roll;
     const core = roll.coreOf(0) as CharacterCore;
     const frozen = pred[FLAT_FREEZE_LEFT] > 0;
@@ -1551,11 +2681,11 @@ export class RouteFollower {
       }
     } else {
 
-      roll.loadFlat(0, pred, 0);
+      roll.loadFlat(0, pred, 0, this.S);
       let bi = -1;
       let bd = Infinity;
       for (let i = 0; i <= Math.min(N - 2, 40); i++) {
-        const d = trackDist(cur.states, i * FLAT_STRIDE, core, frozen);
+        const d = trackDist(cur.states, i * this.S, core, frozen);
         if (d < bd) {
           bd = d;
           bi = i;
@@ -1590,17 +2720,17 @@ export class RouteFollower {
 
     const starts = particleStarts(s.col, pred, s.o.particles, s.o.late ? 0 : 2);
     const cur = this.route;
-    if (this.o.rejoin) s.setRejoin(cur, 0, cur.states.length / FLAT_STRIDE - 1);
+    if (this.o.rejoin) s.setRejoin(cur, 0, cur.states.length / this.S - 1);
     let r = s.search(starts, MACRO_ROOT, this.o.replanNodes);
     s.setRejoin(null, 0, 0);
     if (r !== null && r.rejoinAt !== undefined) {
 
       const ri = r.rejoinAt;
-      const N0 = cur.states.length / FLAT_STRIDE;
+      const N0 = cur.states.length / this.S;
       const inputs = [...r.inputs, ...cur.inputs.slice(ri)];
-      const states = new Float64Array((inputs.length + 1) * FLAT_STRIDE);
-      states.set(r.states.subarray(0, (r.inputs.length + 1) * FLAT_STRIDE), 0);
-      states.set(cur.states.subarray((ri + 1) * FLAT_STRIDE, N0 * FLAT_STRIDE), (r.inputs.length + 1) * FLAT_STRIDE);
+      const states = new Float64Array((inputs.length + 1) * this.S);
+      states.set(r.states.subarray(0, (r.inputs.length + 1) * this.S), 0);
+      states.set(cur.states.subarray((ri + 1) * this.S, N0 * this.S), (r.inputs.length + 1) * this.S);
       r = { ...r, inputs, states, ticks: inputs.length };
       this.rejoins++;
     }
@@ -1646,6 +2776,7 @@ export function liveLoop(
   atGoal: (w: SimWorld) => boolean,
 ): { arrive: number; died: boolean; freezes: number; decisions: number; ms: number; end?: string } {
   const { lag, jitter, maxTicks } = walk;
+  const S = flatStrideOf(col);
   const world = new SimWorld(col, { respawnDelayTicks: 1_000_000 });
   world.addTee(0, start);
   const pred = new SimWorld(col, { respawnDelayTicks: 1_000_000 });
@@ -1662,22 +2793,22 @@ export function liveLoop(
   let wasFrozen = false;
   let decisions = 0;
   let ms = 0;
-  const snap = new Float64Array(FLAT_STRIDE);
-  const preds = new Float64Array(FLAT_STRIDE * PRED_OFFSETS.length);
+  const snap = new Float64Array(S);
+  const preds = new Float64Array(S * PRED_OFFSETS.length);
   const last = PRED_OFFSETS[PRED_OFFSETS.length - 1];
   for (let T = 0; T < maxTicks; T++) {
     if (T % 2 === 0) {
       decisions++;
       const tf = performance.now();
-      world.saveFlat(0, snap, 0);
-      pred.loadFlat(0, snap, 0);
+      world.saveFlat(0, snap, 0, S);
+      pred.loadFlat(0, snap, 0, S);
       let h2 = heldNom;
       let pi = 0;
       while (pi < sentNom.length && sentNom[pi].atNom < T) pi++;
       for (let k = T; ; k++) {
 
         const off = k - T - lag;
-        for (let n = 0; n < PRED_OFFSETS.length; n++) if (PRED_OFFSETS[n] === off || (PRED_OFFSETS[n] < -lag && k === T)) pred.saveFlat(0, preds, n * FLAT_STRIDE);
+        for (let n = 0; n < PRED_OFFSETS.length; n++) if (PRED_OFFSETS[n] === off || (PRED_OFFSETS[n] < -lag && k === T)) pred.saveFlat(0, preds, n * S, S);
         if (off >= last) break;
         while (pi < sentNom.length && sentNom[pi].atNom <= k) h2 = sentNom[pi++].input;
         pred.setInput(0, h2);
@@ -1708,8 +2839,9 @@ export function liveLoop(
 
 export function followRoute(searcher: PathSearcher, route: Route, start: { x: number; y: number }, walk: LiveWalk & { follow?: Partial<FollowOpts> }): WalkResult {
   const follower = new RouteFollower(searcher, route, walk.follow);
-  const nominal = PRED_OFFSETS.indexOf(0) * FLAT_STRIDE;
-  const r = liveLoop(searcher.col, start, walk, (preds, now) => follower.decide(preds.subarray(nominal, nominal + FLAT_STRIDE), now), (w) => searcher.atGoal(w));
+  const S = flatStrideOf(searcher.col);
+  const nominal = PRED_OFFSETS.indexOf(0) * S;
+  const r = liveLoop(searcher.col, start, walk, (preds, now) => follower.decide(preds.subarray(nominal, nominal + S), now), (w) => searcher.atGoal(w));
   return {
     arrive: r.arrive,
     died: r.died,
@@ -1879,8 +3011,6 @@ export function resetWalkerStats(): void {
 
 type PlanEnd = { pick: Route | null; target: number; frozenAtStart: boolean; ahead: number; fast?: boolean };
 
-const NOMINAL = PRED_OFFSETS.indexOf(0) * FLAT_STRIDE;
-
 const HOLD_EXTRA = 48;
 
 const WALKER_ANCHORS = 3;
@@ -1928,7 +3058,10 @@ export class SegmentWalker {
   private readonly o: SegmentOpts;
   private readonly roll: SimWorld;
   private restSim: SimWorld | null = null;
-  private readonly restBuf = new Float64Array(FLAT_STRIDE);
+
+  private readonly S: number;
+  private readonly NOMINAL: number;
+  private readonly restBuf: Float64Array;
 
   private tape: PlayerInput[] | null = null;
   private rootAt = 0;
@@ -2020,6 +3153,9 @@ export class SegmentWalker {
     if (copies !== null && (!copies.o.roots || copies.o.particles !== segmentCopies(this.o))) throw new Error(`copies searcher: roots copies, ${segmentCopies(this.o)} particles`);
     if (thin.o.particles !== 1) throw new Error("thin searcher: one copy");
     this.thin = thin;
+    this.S = thin.flatStride;
+    this.NOMINAL = PRED_OFFSETS.indexOf(0) * this.S;
+    this.restBuf = new Float64Array(this.S);
     this.copies = copies;
 
     this.onward = this.o.onward ? thin.withOpts({ w: 2.5, maxNodes: this.o.onwardNodes * this.o.maxGrowth, maxExpansions: 1e9, improveExpansions: 0, timeLimitMs: 1e9, particles: 1, late: false, roots: false, clearPx: 0, clearCost: 0 }) : null;
@@ -2035,7 +3171,7 @@ export class SegmentWalker {
   }
 
   decide(preds: Float64Array, now: number, lag: number): PlayerInput {
-    return resolveAim(this.decideRaw(preds, now, lag), preds[NOMINAL + FLAT_POS_X], preds[NOMINAL + FLAT_POS_Y]);
+    return resolveAim(this.decideRaw(preds, now, lag), preds[this.NOMINAL + FLAT_POS_X], preds[this.NOMINAL + FLAT_POS_Y]);
   }
 
   private decideRaw(preds: Float64Array, now: number, lag: number): PlayerInput {
@@ -2043,7 +3179,7 @@ export class SegmentWalker {
     this.lagNow = lag;
     this.decideAt = this.clock();
     if (this.waitThaw) {
-      if (preds[NOMINAL + FLAT_FREEZE_LEFT] > 0) return this.last;
+      if (preds[this.NOMINAL + FLAT_FREEZE_LEFT] > 0) return this.last;
       this.waitThaw = false;
     }
     if (this.pending !== null && this.pendingLive) return this.slice(preds, at, now);
@@ -2126,7 +3262,7 @@ export class SegmentWalker {
     const minEnd = this.followEnd();
     walkerStats.rechecks++;
     let missed = 0;
-    for (let j = 1; j < P; j++) if (!this.plays(tape, k, starts, j * FLAT_STRIDE, this.target, true, -1, undefined, 0, minEnd)) missed++;
+    for (let j = 1; j < P; j++) if (!this.plays(tape, k, starts, j * this.S, this.target, true, -1, undefined, 0, minEnd)) missed++;
     for (let j = 0; j < this.o.jitterCopies; j++) if (!this.plays(tape, k, starts, 0, this.target, true, j, undefined, 0, minEnd)) missed++;
     if (this.tapeSeen !== tape) {
       this.tapeSeen = tape;
@@ -2159,7 +3295,7 @@ export class SegmentWalker {
   private startLive(preds: Float64Array, at: number, now: number): void {
     this.searches++;
     walkerStats.plans++;
-    this.trace?.(`plan begun at ${at - this.lagNow} (tee ${preds[NOMINAL + FLAT_POS_X].toFixed(0)},${preds[NOMINAL + FLAT_POS_Y].toFixed(0)} v ${preds[NOMINAL + FLAT_VEL_X].toFixed(1)},${preds[NOMINAL + FLAT_VEL_Y].toFixed(1)} frozen ${preds[NOMINAL + FLAT_FREEZE_LEFT]}) ahead ${this.planTicks}`);
+    this.trace?.(`plan begun at ${at - this.lagNow} (tee ${preds[this.NOMINAL + FLAT_POS_X].toFixed(0)},${preds[this.NOMINAL + FLAT_POS_Y].toFixed(0)} v ${preds[this.NOMINAL + FLAT_VEL_X].toFixed(1)},${preds[this.NOMINAL + FLAT_VEL_Y].toFixed(1)} frozen ${preds[this.NOMINAL + FLAT_FREEZE_LEFT]}) ahead ${this.planTicks}`);
     const starts = this.copyStarts(preds);
     const ahead = this.o.rollAhead ? this.planTicks : 0;
     if (this.o.coast === "smart") this.holdIn = this.chooseHold(starts, Math.max(ahead, 12));
@@ -2184,7 +3320,7 @@ export class SegmentWalker {
     let bestScore = Infinity;
     for (const c of cands) {
       let worst = 0;
-      for (let j = 0; j < PRED_OFFSETS.length; j++) worst = Math.max(worst, this.holdScore(starts, j * FLAT_STRIDE, c, ticks + HOLD_EXTRA));
+      for (let j = 0; j < PRED_OFFSETS.length; j++) worst = Math.max(worst, this.holdScore(starts, j * this.S, c, ticks + HOLD_EXTRA));
       if (worst < bestScore) {
         bestScore = worst;
         best = c;
@@ -2196,7 +3332,7 @@ export class SegmentWalker {
   private holdScore(st: Float64Array, off: number, input: PlayerInput, ticks: number): number {
     const roll = this.roll;
     const core = roll.coreOf(0) as CharacterCore;
-    roll.loadFlat(0, st, off);
+    roll.loadFlat(0, st, off, this.S);
     for (let t = 0; t < ticks; t++) {
       if ((t & 1) === 0) roll.setInput(0, resolveAim(input, core.pos.x, core.pos.y));
       roll.step();
@@ -2212,15 +3348,15 @@ export class SegmentWalker {
     const core = roll.coreOf(0) as CharacterCore;
     const out = starts.slice();
     const hold = this.hold();
-    for (let o = 0; o < out.length; o += FLAT_STRIDE) {
-      roll.loadFlat(0, starts, o);
+    for (let o = 0; o < out.length; o += this.S) {
+      roll.loadFlat(0, starts, o, this.S);
       let alive = true;
       for (let t = 0; t < ticks && alive; t++) {
         if ((t & 1) === 0) roll.setInput(0, resolveAim(hold, core.pos.x, core.pos.y));
         roll.step();
         alive = roll.isAlive(0);
       }
-      if (alive) roll.saveFlat(0, out, o);
+      if (alive) roll.saveFlat(0, out, o, this.S);
     }
     return out;
   }
@@ -2316,14 +3452,14 @@ export class SegmentWalker {
     this.lookTried = tape;
     const P = segmentCopies(this.o);
     const starts = this.copyStarts(preds);
-    const ends = new Float64Array(P * FLAT_STRIDE);
+    const ends = new Float64Array(P * this.S);
     for (let j = 0; j < P; j++) {
 
-      if (!this.plays(tape, k, starts, j * FLAT_STRIDE, ANY_END, true, -1, ends, j * FLAT_STRIDE, tape.length - 1)) {
+      if (!this.plays(tape, k, starts, j * this.S, ANY_END, true, -1, ends, j * this.S, tape.length - 1)) {
         if (j === 0) {
           return;
         }
-        ends.copyWithin(j * FLAT_STRIDE, 0, FLAT_STRIDE);
+        ends.copyWithin(j * this.S, 0, this.S);
       } else if (j === 0) this.endIdx = k + this.playedTicks;
     }
     this.takeWork();
@@ -2350,7 +3486,7 @@ export class SegmentWalker {
   }
 
   private atEnd(preds: Float64Array): boolean {
-    this.roll.loadFlat(0, preds, NOMINAL);
+    this.roll.loadFlat(0, preds, this.NOMINAL, this.S);
     return this.ended(this.target);
   }
 
@@ -2364,9 +3500,9 @@ export class SegmentWalker {
       const k = late + d;
       if (k < 0 || k >= nx.tape.length) continue;
 
-      let ok = this.plays(nx.tape, k, preds, NOMINAL, nx.target, false, -1, undefined, 0, minEnd);
+      let ok = this.plays(nx.tape, k, preds, this.NOMINAL, nx.target, false, -1, undefined, 0, minEnd);
       let misses = 0;
-      for (let j = 1; j < P && ok; j++) if (!this.plays(nx.tape, k, starts, j * FLAT_STRIDE, nx.target, true, -1, undefined, 0, minEnd)) ok = ++misses <= this.o.adoptMisses;
+      for (let j = 1; j < P && ok; j++) if (!this.plays(nx.tape, k, starts, j * this.S, nx.target, true, -1, undefined, 0, minEnd)) ok = ++misses <= this.o.adoptMisses;
       for (let j = 0; j < this.o.jitterCopies && ok; j++) if (!this.plays(nx.tape, k, starts, 0, nx.target, true, j, undefined, 0, minEnd)) ok = ++misses <= this.o.adoptMisses;
       if (!ok) continue;
       this.tape = nx.tape;
@@ -2392,7 +3528,7 @@ export class SegmentWalker {
       this.restSim = new SimWorld(s.col, { respawnDelayTicks: 1_000_000 });
       this.restSim.addTee(0, { x: 0, y: 0 });
     }
-    this.roll.saveFlat(0, this.restBuf, 0);
+    this.roll.saveFlat(0, this.restBuf, 0, this.S);
     const played = restPlay(this.restSim, this.restBuf, 0, this.o.restTicks);
     this.work += Math.abs(played);
     return played >= 0;
@@ -2415,10 +3551,10 @@ export class SegmentWalker {
   private plays(tape: readonly PlayerInput[], i: number, st: Float64Array, off: number, target: number, atStart: boolean, jitter = -1, out?: Float64Array, outOff = 0, minEnd = 0, uniform = false): boolean {
     const roll = this.roll;
     const core = roll.coreOf(0) as CharacterCore;
-    roll.loadFlat(0, st, off);
+    roll.loadFlat(0, st, off, this.S);
     this.playedTicks = 0;
     if (i >= minEnd && this.ended(target)) {
-      if (out !== undefined) roll.saveFlat(0, out, outOff);
+      if (out !== undefined) roll.saveFlat(0, out, outOff, this.S);
       return atStart;
     }
     let still = 0;
@@ -2447,7 +3583,7 @@ export class SegmentWalker {
       } else still = 0;
       if (k >= minEnd && this.ended(target)) {
         this.playedTicks = k - i + 1;
-        if (out !== undefined) roll.saveFlat(0, out, outOff);
+        if (out !== undefined) roll.saveFlat(0, out, outOff, this.S);
         return true;
       }
     }
@@ -2456,8 +3592,8 @@ export class SegmentWalker {
 
   private works(preds: Float64Array, i: number): boolean {
     const tape = this.tape as PlayerInput[];
-    if (tape === this.fastTape && !this.inEntry(preds[NOMINAL + FLAT_POS_X], preds[NOMINAL + FLAT_POS_Y])) return this.plays(tape, i, preds, NOMINAL, END_ENTRY, false);
-    return this.plays(tape, i, preds, NOMINAL, this.target, false, -1, undefined, 0, this.followEnd());
+    if (tape === this.fastTape && !this.inEntry(preds[this.NOMINAL + FLAT_POS_X], preds[this.NOMINAL + FLAT_POS_Y])) return this.plays(tape, i, preds, this.NOMINAL, END_ENTRY, false);
+    return this.plays(tape, i, preds, this.NOMINAL, this.target, false, -1, undefined, 0, this.followEnd());
   }
 
   private followEnd(): number {
@@ -2466,18 +3602,18 @@ export class SegmentWalker {
 
   private copyStarts(preds: Float64Array): Float64Array {
     const col = this.thin.col;
-    const nominal = PRED_OFFSETS.indexOf(0) * FLAT_STRIDE;
-    const starts = new Float64Array(segmentCopies(this.o) * FLAT_STRIDE);
-    starts.set(preds.subarray(nominal, nominal + FLAT_STRIDE), 0);
+    const nominal = PRED_OFFSETS.indexOf(0) * this.S;
+    const starts = new Float64Array(segmentCopies(this.o) * this.S);
+    starts.set(preds.subarray(nominal, nominal + this.S), 0);
     let j = 1;
     for (const off of this.o.lagOffsets) {
       const n = PRED_OFFSETS.indexOf(off);
       if (n < 0) throw new Error(`lag offset ${off} not predicted`);
-      starts.set(preds.subarray(n * FLAT_STRIDE, (n + 1) * FLAT_STRIDE), j++ * FLAT_STRIDE);
+      starts.set(preds.subarray(n * this.S, (n + 1) * this.S), j++ * this.S);
     }
     for (const [dx, dy] of this.o.nudges) {
-      const o = j++ * FLAT_STRIDE;
-      starts.set(preds.subarray(nominal, nominal + FLAT_STRIDE), o);
+      const o = j++ * this.S;
+      starts.set(preds.subarray(nominal, nominal + this.S), o);
       const x = preds[nominal + FLAT_POS_X] + dx;
       const y = preds[nominal + FLAT_POS_Y] + dy;
 
@@ -2494,7 +3630,7 @@ export class SegmentWalker {
     const lib = this.library;
     const out = { added: 0, grades: [] as number[] };
     if (lib === null) return out;
-    const S = FLAT_STRIDE;
+    const S = this.S;
     const N = Math.min(states.length / S, inputs.length);
     const Pc = segmentCopies(this.o);
     let i = 2;
@@ -2504,7 +3640,7 @@ export class SegmentWalker {
       if (target < 0) break;
       let j = i + 1;
       for (; j < N; j++) {
-        this.roll.loadFlat(0, states, j * S);
+        this.roll.loadFlat(0, states, j * S, this.S);
         if (this.ended(target)) break;
       }
       if (j >= N) break;
@@ -2577,7 +3713,7 @@ export class SegmentWalker {
     if (this.o.settleTicks <= 0) return null;
     const roll = this.roll;
     const core = roll.coreOf(0) as CharacterCore;
-    roll.loadFlat(0, starts, 0);
+    roll.loadFlat(0, starts, 0, this.S);
     const hold = this.hold();
     let still = 0;
     for (let t = 1; t <= this.o.settleTicks; t++) {
@@ -2617,7 +3753,7 @@ export class SegmentWalker {
     const cands = list ?? lib.candidates(starts, 0, this.o.libraryAsk, this.o.libraryReach, this.o.libraryWay);
 
     const ok: { tape: PlayerInput[]; misses: number; target: number; d: number; speed: number }[] = [];
-    const end = new Float64Array(FLAT_STRIDE);
+    const end = new Float64Array(this.S);
     let hit: { tape: PlayerInput[]; target: number } | null = null;
     const walker = this;
 
@@ -2629,7 +3765,7 @@ export class SegmentWalker {
       let missed = 0;
 
       for (let j = 1; j < Pc && missed <= allowed; j++) {
-        if (!walker.plays(c.tape, 0, starts, j * FLAT_STRIDE, end, true)) missed++;
+        if (!walker.plays(c.tape, 0, starts, j * walker.S, end, true)) missed++;
         yield walker.takeWork();
       }
       for (let j = 0; j < walker.o.jitterCopies && missed <= allowed; j++) {
@@ -2678,8 +3814,8 @@ export class SegmentWalker {
 
   private trajectoryOf(starts: Float64Array, tape: readonly PlayerInput[], upto = Infinity): number[] {
     const roll = this.roll;
-    roll.loadFlat(0, starts, 0);
-    const buf = new Float64Array(FLAT_STRIDE);
+    roll.loadFlat(0, starts, 0, this.S);
+    const buf = new Float64Array(this.S);
     const out: number[] = [];
     const core = roll.coreOf(0) as CharacterCore;
     for (let k = 0; k + 1 < Math.min(tape.length, upto); k++) {
@@ -2687,7 +3823,7 @@ export class SegmentWalker {
       roll.step();
       if (!roll.isAlive(0)) break;
       if ((k + 1) % TRAJ_EVERY === 0) {
-        roll.saveFlat(0, buf, 0);
+        roll.saveFlat(0, buf, 0, this.S);
         out.push(...trajectoryNumbers(buf, 0));
       }
     }
@@ -2701,7 +3837,7 @@ export class SegmentWalker {
     if (!this.plays(tape, 0, starts, 0, target, false, -1, undefined, 0, entryAt)) return null;
     const cut = this.playedTicks < tape.length ? tape.slice(0, this.playedTicks) : tape;
 
-    const S = FLAT_STRIDE;
+    const S = this.S;
     const preds = new Float64Array(S * PRED_OFFSETS.length);
     for (let n = 0; n < PRED_OFFSETS.length; n++) preds.set(starts.subarray(0, S), n * S);
     const cs = this.copyStarts(preds);
@@ -2725,19 +3861,20 @@ export class SegmentWalker {
     const onwardNodes = this.o.onwardNodes * this.growth;
     if (this.o.candidates > 0) {
       thin.setSegment(seg);
-      let cands = yield* thin.searchManyGen(starts.subarray(0, FLAT_STRIDE), MACRO_ROOT, thinNodes, this.o.candidates);
+      let cands = yield* thin.searchManyGen(starts.subarray(0, this.S), MACRO_ROOT, thinNodes, this.o.candidates);
       thin.setSegment(null);
       const P = segmentCopies(this.o);
 
       const onwardOk = new Map<Route, boolean>();
       let onwardFails = 0;
       const onwardSearcher = this.onward;
+      const thinS = this.S;
       const goesOn = function* (c: Route): Generator<number, boolean, void> {
         if (onwardSearcher === null || c.segmentEnd !== true) return true;
         let ok = onwardOk.get(c);
         if (ok === undefined) {
           if (onwardFails >= ONWARD_TRIES) return true;
-          ok = (yield* onwardSearcher.searchGen(c.states.subarray(c.ticks * FLAT_STRIDE), MACRO_ROOT, onwardNodes)) !== null;
+          ok = (yield* onwardSearcher.searchGen(c.states.subarray(c.ticks * thinS), MACRO_ROOT, onwardNodes)) !== null;
           onwardOk.set(c, ok);
           if (!ok) {
             walker.deadEnds++;
@@ -2760,7 +3897,7 @@ export class SegmentWalker {
 
           if (this.wide === null || cands.length === 0) break;
           this.wide.setSegment(seg);
-          cands = yield* this.wide.searchManyGen(starts.subarray(0, FLAT_STRIDE), MACRO_ROOT, thinNodes, this.o.wideCandidates);
+          cands = yield* this.wide.searchManyGen(starts.subarray(0, this.S), MACRO_ROOT, thinNodes, this.o.wideCandidates);
           this.wide.setSegment(null);
           this.widened++;
         }
@@ -2772,7 +3909,7 @@ export class SegmentWalker {
           let held = 0;
 
           for (let j = 1; j < P; j++) {
-            if (this.plays(c.inputs, 0, starts, j * FLAT_STRIDE, t, true)) held++;
+            if (this.plays(c.inputs, 0, starts, j * this.S, t, true)) held++;
             yield this.takeWork();
           }
           for (let j = 0; j < this.o.jitterCopies; j++) {
@@ -2818,13 +3955,13 @@ export class SegmentWalker {
     if (pick === null && this.o.candidates === 0) {
 
       thin.setSegment(seg);
-      fallback = yield* thin.searchGen(starts.subarray(0, FLAT_STRIDE), MACRO_ROOT, thinNodes);
+      fallback = yield* thin.searchGen(starts.subarray(0, this.S), MACRO_ROOT, thinNodes);
       thin.setSegment(null);
     }
     const onwardWay = this.onward;
     const way = function* (): Generator<number, void, void> {
       if (pick !== null || onwardWay === null) return;
-      pick = yield* onwardWay.searchGen(starts.subarray(0, FLAT_STRIDE), MACRO_ROOT, onwardNodes);
+      pick = yield* onwardWay.searchGen(starts.subarray(0, walker.S), MACRO_ROOT, onwardNodes);
       if (pick !== null) walker.thinFound++;
     };
     if (this.o.fallback === "way") yield* way();
@@ -2896,11 +4033,14 @@ export class PathWalker {
   private why = "";
   private readonly walker: SegmentWalker;
   private readonly sim: SimWorld;
-  private readonly preds = new Float64Array(FLAT_STRIDE * PRED_OFFSETS.length);
+  private readonly S: number;
+  private readonly preds: Float64Array;
   private sent: { tick: number; input: PlayerInput }[] = [];
   private readonly empty = emptyInput();
 
   constructor(col: Collision, goal: PathGoal, regionAround: { tx: number; ty: number }, opts: { search?: Partial<PathSearchOpts>; segment?: Partial<SegmentOpts>; clock?: () => number; library?: SegmentLibrary | null; trace?: (msg: string) => void; maxTicks?: number; entry?: readonly TileBox[] } = {}) {
+    this.S = flatStrideOf(col);
+    this.preds = new Float64Array(this.S * PRED_OFFSETS.length);
     this.goal = goal;
     this.startTile = { ...regionAround };
     this.maxTicks = opts.maxTicks ?? WALKER_MAX_TICKS;
@@ -2935,6 +4075,10 @@ export class PathWalker {
 
   get onPlan(): boolean {
     return this.phaseValue === "walking" && this.walker.onPlan;
+  }
+
+  get capped(): boolean {
+    return this.walker.capped;
   }
 
   get reason(): string {
@@ -2992,7 +4136,7 @@ export class PathWalker {
     for (const s of this.sent) if (s.tick + lag <= tick) held = s.input;
     for (let k = 0; ; k++) {
       const off = k - lag;
-      for (let n = 0; n < PRED_OFFSETS.length; n++) if (PRED_OFFSETS[n] === off || (PRED_OFFSETS[n] < -lag && k === 0)) sim.saveFlat(0, this.preds, n * FLAT_STRIDE);
+      for (let n = 0; n < PRED_OFFSETS.length; n++) if (PRED_OFFSETS[n] === off || (PRED_OFFSETS[n] < -lag && k === 0)) sim.saveFlat(0, this.preds, n * this.S, this.S);
       if (off >= last) break;
       for (const s of this.sent) if (s.tick + lag === tick + k) held = s.input;
       sim.setInput(0, held);
@@ -3002,15 +4146,16 @@ export class PathWalker {
 }
 
 export function particleStarts(col: Collision, st: Float64Array, particles: number, nudgePx: number): Float64Array {
-  const starts = new Float64Array(FLAT_STRIDE * particles);
+  const S = flatStrideOf(col);
+  const starts = new Float64Array(S * particles);
   for (let j = 0; j < particles; j++) {
-    starts.set(st.subarray(0, FLAT_STRIDE), j * FLAT_STRIDE);
+    starts.set(st.subarray(0, S), j * S);
     const nx = j === 0 ? 0 : (j % 2 === 1 ? nudgePx : -nudgePx) * Math.ceil(j / 2);
     const x = st[FLAT_POS_X] + nx;
     const y = st[FLAT_POS_Y];
     if (nx === 0 || col.isSolid(x - HALF, y - HALF) || col.isSolid(x + HALF, y - HALF) || col.isSolid(x - HALF, y + HALF) || col.isSolid(x + HALF, y + HALF)) continue;
-    starts[j * FLAT_STRIDE + FLAT_POS_X] = x;
-    starts[j * FLAT_STRIDE + FLAT_PREV_X] = st[FLAT_PREV_X] + nx;
+    starts[j * S + FLAT_POS_X] = x;
+    starts[j * S + FLAT_PREV_X] = st[FLAT_PREV_X] + nx;
   }
   return starts;
 }
@@ -3023,7 +4168,8 @@ export function startState(col: Collision, pos: { x: number; y: number }, ticks:
     w.setInput(0, e);
     w.step();
   }
-  const st = new Float64Array(FLAT_STRIDE);
-  w.saveFlat(0, st, 0);
+  const S = w.flatStride;
+  const st = new Float64Array(S);
+  w.saveFlat(0, st, 0, S);
   return st;
 }

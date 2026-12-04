@@ -5,9 +5,11 @@ import { crc32 } from "node:zlib";
 import type { Vec2 } from "../core/vmath.ts";
 import { vnormalize } from "../core/vmath.ts";
 import type { Collision } from "../core/collision.ts";
+import type { SwitchTarget } from "../core/collision.ts";
+import { freezeTicksOf } from "../core/collision.ts";
 import { evolveCore, needsEvolve } from "../demo/reckoning.ts";
 import type { ProjectileState, TeeState, WorldView } from "../core/types.ts";
-import { WEAPON_GRENADE, WEAPON_GUN, WEAPON_HAMMER, WEAPON_LASER, WEAPON_NINJA, WEAPON_SHOTGUN } from "../core/types.ts";
+import { CHARACTERFLAG_WEAPON_NINJA, WEAPON_GRENADE, WEAPON_GUN, WEAPON_HAMMER, WEAPON_LASER, WEAPON_NINJA, WEAPON_SHOTGUN } from "../core/types.ts";
 import { PHYSICAL_SIZE, SERVER_TICK_SPEED, TUNING } from "../core/tuning.ts";
 import { Projectile } from "../core/projectile.ts";
 import { loadMapCollision } from "../map/loadMap.ts";
@@ -52,6 +54,10 @@ export type SnapDDNetCharacter = {
   m_FreezeStart?: number | null;
 
   m_StrongWeakID?: number | null;
+
+  m_TeleCheckpoint?: number | null;
+
+  m_NinjaActivationTick?: number | null;
 };
 
 export type SnapProjectile = { x: number; y: number; vel_x: number; vel_y: number; type_: number; start_tick: number };
@@ -84,6 +90,10 @@ const DDNET_PROJECTILE_UUID = uuidInts("ddnet-projectile@netobj.ddnet.tw");
 const DDNET_LASER_UUID = uuidInts("laser@netobj.ddnet.tw");
 
 const DDNET_PLAYER_UUID = uuidInts("player@netobj.ddnet.tw");
+
+const DDNET_SWITCH_STATE_UUID = uuidInts("switch-state@netobj.ddnet.tw");
+
+export type LiveSwitches = { team: number; highest: number; status: Uint8Array; timers: { number: number; endTick: number }[] };
 
 export const EXPLAYERFLAG_AFK = 1 << 0;
 export const EXPLAYERFLAG_PAUSED = 1 << 1;
@@ -131,8 +141,6 @@ export function projectileFromItem(type: number, id: number, f: ArrayLike<number
   return { id, type: weapon, owner, pos: proj.posAtTick(tick), vel: { ...proj.vel }, startTick, spawnPos: { ...pos }, dir: { ...dir } };
 }
 
-const DEEP_FREEZE_TICKS = 3 * SERVER_TICK_SPEED;
-
 function jumpsLeftOf(jumps: number, jumped: number, jumpedTotal: number, pos: Vec2, collision: Collision): number {
   if (jumps <= 0) return 0;
   const grounded =
@@ -141,6 +149,21 @@ function jumpsLeftOf(jumps: number, jumped: number, jumpedTotal: number, pos: Ve
   if (grounded) return jumps;
   if (jumped & 2) return 0;
   return Math.max(0, jumps - 1 - jumpedTotal);
+}
+
+function fireDelayMs(weapon: number): number {
+  switch (weapon) {
+    case WEAPON_GUN:
+      return TUNING.gunFireDelay;
+    case WEAPON_SHOTGUN:
+      return TUNING.shotgunFireDelay;
+    case WEAPON_GRENADE:
+      return TUNING.grenadeFireDelay;
+    case WEAPON_LASER:
+      return TUNING.laserFireDelay;
+    default:
+      return TUNING.hammerFireDelay;
+  }
 }
 
 export function decodeCharacter(
@@ -159,17 +182,21 @@ export function decodeCharacter(
 
   const freezeEnd = ex?.m_FreezeEnd ?? 0;
   let freezeTicksLeft = 0;
-  if (freezeEnd === -1) freezeTicksLeft = DEEP_FREEZE_TICKS;
+
+  if (freezeEnd === -1) freezeTicksLeft = freezeTicksOf(collision);
   else if (freezeEnd > 0) freezeTicksLeft = Math.max(1, freezeEnd - tick);
   const frozen = freezeTicksLeft > 0;
 
   let activeWeapon = item.weapon;
-  if (activeWeapon === WEAPON_NINJA && frozen) activeWeapon = prev?.activeWeapon ?? WEAPON_GUN;
+
+  if (activeWeapon === WEAPON_NINJA && frozen && (ex === undefined || (ex.m_Flags & CHARACTERFLAG_WEAPON_NINJA) === 0)) activeWeapon = prev?.activeWeapon ?? WEAPON_GUN;
 
   const jumps = ex?.m_Jumps ?? 2;
   const jumpedTotalRaw = ex?.m_JumpedTotal;
 
   const jumpedTotal = typeof jumpedTotalRaw === "number" && jumpedTotalRaw >= 0 ? jumpedTotalRaw : 0;
+
+  const attackWeapon = prev !== undefined && prev.attackTick === item.attack_tick && prev.attackWeapon !== undefined ? prev.attackWeapon : activeWeapon;
 
   return {
     id: item.client_id,
@@ -192,22 +219,28 @@ export function decodeCharacter(
     attackTick: item.attack_tick,
 
     sinceAttack: Math.max(0, tick - item.attack_tick),
-
-    attackWeapon: prev !== undefined && prev.attackTick === item.attack_tick && prev.attackWeapon !== undefined ? prev.attackWeapon : activeWeapon,
+    attackWeapon,
     hookTick: core.hook_tick,
     jumpedTotal: typeof jumpedTotalRaw === "number" && jumpedTotalRaw >= 0 ? jumpedTotalRaw : undefined,
 
-    reloadTicks: Math.max(0, item.attack_tick + Math.trunc(((hammerHit ? TUNING.hammerHitFireDelay : TUNING.hammerFireDelay) * SERVER_TICK_SPEED) / 1000) - tick),
+    reloadTicks: Math.max(0, item.attack_tick + Math.trunc(((attackWeapon === WEAPON_HAMMER ? (hammerHit ? TUNING.hammerHitFireDelay : TUNING.hammerFireDelay) : fireDelayMs(attackWeapon)) * SERVER_TICK_SPEED) / 1000) - tick),
 
     frozenFor: !frozen
       ? undefined
       : typeof ex?.m_FreezeStart === "number" && ex.m_FreezeStart > 0
         ? Math.max(0, tick - ex.m_FreezeStart)
-        : Math.max(0, 3 * SERVER_TICK_SPEED - freezeTicksLeft),
+        : Math.max(0, freezeTicksOf(collision) - freezeTicksLeft),
+
+    ninjaFor:
+      typeof ex?.m_NinjaActivationTick === "number" && ex.m_NinjaActivationTick !== -1 && (ex.m_Flags & CHARACTERFLAG_WEAPON_NINJA) !== 0
+        ? Math.max(0, tick - ex.m_NinjaActivationTick)
+        : undefined,
 
     jumps,
     ddnetFlags: ex?.m_Flags,
     strongWeakId: typeof ex?.m_StrongWeakID === "number" && ex.m_StrongWeakID >= 0 ? ex.m_StrongWeakID : undefined,
+
+    teleCheckpoint: typeof ex?.m_TeleCheckpoint === "number" && ex.m_TeleCheckpoint >= 0 ? ex.m_TeleCheckpoint : undefined,
   };
 }
 
@@ -223,6 +256,8 @@ export class LiveWorld implements WorldView {
 
   private readonly flagsById = new Map<number, number>();
 
+  switches: LiveSwitches | null = null;
+
   private hammerHitPoints: { x: number; y: number; tick: number }[] = [];
   private readonly hitAttack = new Map<number, number>();
 
@@ -230,6 +265,8 @@ export class LiveWorld implements WorldView {
 
   constructor(collision: Collision) {
     this.collision = collision;
+
+    collision.switchSeed = (sim) => this.seedSwitches(sim);
   }
 
   get noWeakHook(): boolean {
@@ -238,6 +275,7 @@ export class LiveWorld implements WorldView {
 
   setCollision(c: Collision): void {
     this.collision = c;
+    c.switchSeed = (sim) => this.seedSwitches(sim);
   }
 
   noteHammerHits(points: readonly { x: number; y: number; tick: number }[]): void {
@@ -363,6 +401,9 @@ export class LiveWorld implements WorldView {
       }
     }
 
+    this.switches = null;
+    if (raw !== undefined) this.readSwitchState(raw);
+
     this.flagsById.clear();
     const playerType = raw === undefined ? -1 : exTypeId(raw, DDNET_PLAYER_UUID);
     if (raw !== undefined && playerType !== -1) {
@@ -370,6 +411,41 @@ export class LiveWorld implements WorldView {
         if (it.type_id !== playerType || it.data.length < 1) continue;
         this.flagsById.set(it.id, it.data[0]);
       }
+    }
+  }
+
+  private readSwitchState(raw: readonly RawSnapItem[]): void {
+    this.switches = null;
+    const type = exTypeId(raw, DDNET_SWITCH_STATE_UUID);
+    if (type === -1) return;
+    for (const it of raw) {
+      if (it.type_id !== type || it.data.length < 9) continue;
+      const highest = Math.min(255, Math.max(0, it.data[0], this.collision.highestSwitchNumber));
+      const status = new Uint8Array(highest + 1);
+      for (let n = 0; n <= highest; n++) status[n] = n < 256 ? (it.data[1 + (n >> 5)] >>> (n & 31)) & 1 : 0;
+      const timers: { number: number; endTick: number }[] = [];
+      if (it.data.length >= 17) {
+        for (let j = 0; j < 4; j++) {
+          const number = it.data[9 + j];
+          const endTick = it.data[13 + j];
+          if (endTick > 0 && number >= 0 && number <= highest) timers.push({ number, endTick });
+        }
+      }
+      this.switches = { team: it.id, highest, status, timers };
+      return;
+    }
+  }
+
+  seedSwitches(sim: SwitchTarget, team = 0): void {
+    const sw = this.switches;
+    if (sw === null) return;
+    const left = new Map<number, number>();
+    for (const t of sw.timers) left.set(t.number, t.endTick - this.tick);
+    for (let n = 0; n <= sw.highest; n++) {
+      const rest = left.get(n);
+
+      if (rest === undefined && sim.switchActive(team, n) === (sw.status[n] === 1) && sim.switchEndTick(team, n) > sim.tick) continue;
+      sim.setSwitch(team, n, sw.status[n] === 1, rest !== undefined && rest > 0 ? sim.tick + rest : 0);
     }
   }
 
@@ -403,7 +479,7 @@ export class LiveWorld implements WorldView {
 }
 
 export type MapClientLike = {
-  map?: { mapBuffer?: Buffer; map_name?: string; downloading?: boolean } | undefined;
+  map?: { mapBuffer?: Buffer; map_name?: string; downloading?: boolean; crc?: number } | undefined;
   lastMapDetails?: { map_name: string; map_crc?: number; map_size?: number };
 };
 
@@ -432,10 +508,13 @@ export function mapCollisionFromClient(client: MapClientLike, fallbackMapDir: st
       try {
 
         const d = client.lastMapDetails;
-        if (d !== undefined && d.map_name === rawName && (typeof d.map_size === "number" || typeof d.map_crc === "number")) {
+        const named = d !== undefined && d.map_name === rawName;
+        const wantSize = named ? d.map_size : undefined;
+        const wantCrc = named && typeof d.map_crc === "number" ? d.map_crc : map?.crc;
+        if (typeof wantSize === "number" || typeof wantCrc === "number") {
           const bytes = readFileSync(path);
-          if (typeof d.map_size === "number" && bytes.length !== d.map_size) return null;
-          if (typeof d.map_crc === "number" && crc32(bytes) >>> 0 !== d.map_crc >>> 0) return null;
+          if (typeof wantSize === "number" && bytes.length !== wantSize) return null;
+          if (typeof wantCrc === "number" && crc32(bytes) >>> 0 !== wantCrc >>> 0) return null;
         }
         return loadMapCollision(path).collision;
       } catch {

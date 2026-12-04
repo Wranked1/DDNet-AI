@@ -1,0 +1,17 @@
+# The DDNet AI loader: a small window that downloads the latest GitHub
+# release, checks it against SHA256SUMS.txt, lays it out and starts the bot.
+# core/ is the logic (no window, tested on its own), src-tauri/ the window.
+[workspace]
+members = ["core", "src-tauri"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

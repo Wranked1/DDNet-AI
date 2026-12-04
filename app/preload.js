@@ -35,6 +35,8 @@ contextBridge.exposeInMainWorld("ddnet", {
   proxy: { test: (text) => invoke("proxy:test", String(text ?? "")) },
 
   news: { get: () => invoke("news:get"), take: () => invoke("news:take") },
+
+  ad: { get: () => invoke("ad:get") },
   start: {
     get: () => invoke("start:get"),
 
@@ -66,6 +68,12 @@ contextBridge.exposeInMainWorld("ddnet", {
   copy: (text) => invoke("app:copy", String(text)),
 
   support: { take: () => invoke("support:take") },
+
+  telemetry: {
+    get: () => invoke("telemetry:get"),
+    newId: () => invoke("telemetry:newId"),
+    ad: (act, own) => invoke("telemetry:ad", String(act), own === true),
+  },
   on: (event, cb) => {
     if (!EVENTS.has(event) || typeof cb !== "function") return () => {};
     const listener = (_e, payload) => cb(payload);

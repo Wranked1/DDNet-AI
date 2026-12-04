@@ -92,7 +92,7 @@ let map=null,mapName='',mapKey='',frame=null,prevFrame=null,view=null,dataFound=
 let lines=[],chatOpen=false,chatSeen=-1,boardHeld=false;
 let ac=null,muted=true;
 
-let launchDirty=false,launchRetry=0;
+const launchDirtyKeys=new Set();let launchRetry=0;
 
 const PVIEW=(()=>{try{return viewOf(location.search)}catch{return 'game'}})();
 const IGRA=embedded&&PVIEW==='game'&&!STREAM;
@@ -243,8 +243,24 @@ $('#emo').addEventListener('change',()=>{const v=$('#emo').value;if(v)botCmd('!e
 
 let panel=null,doingText='';
 const MODE_CMD={fight:'!go',passive:'!mode passive',hold:'!mode hold'};
-const STYLE_SHORT={default:t('дефолт'),wb:t('ВБ'),duel:t('дуэль'),race:t('гонка'),gores:t('горес')};
-const STYLE_HINT={default:t('Обычная игра: дерётся там, где игра, ВБ не держит'),wb:t('Держит вейблок и закидывает во фриз всех, кто идёт через него'),duel:t('Один на один: бьёт соперника, никуда не уходит. Включается и сам, когда бот принял дуэль'),race:t('Гонка (тестовая): бежит от старта до финиша, ни с кем не дерётся'),gores:t('Горес (тест): проходит gores-карту по заранее решённому маршруту, ни с кем не дерётся')};
+const STYLE_SHORT={default:t('дефолт'),wb:t('ВБ'),duel:t('дуэль'),race:t('гонка'),gores:t('горес'),ddrace:t('рейс с дамми')};
+const STYLE_HINT={default:t('Обычная игра: дерётся там, где игра, ВБ не держит'),wb:t('Держит вейблок и закидывает во фриз всех, кто идёт через него'),duel:t('Один на один: бьёт соперника, никуда не уходит. Включается и сам, когда бот принял дуэль'),race:t('Гонка (тестовая): бежит от старта до финиша, ни с кем не дерётся'),gores:t('Горес: проходит gores-карту по заранее решённому маршруту, ни с кем не дерётся'),ddrace:t('Рейс с дамми (бета): DDRace-карта вдвоём со вторым ботом, ни с кем не дерётся')};
+
+const DUO_SHORT=STYLE_SHORT.ddrace,DUO_HINT=STYLE_HINT.ddrace,SOLO_SHORT=t('рейс'),SOLO_HINT=t('Рейс: бот один проходит рейс-карту от старта до финиша, ни с кем не дерётся');
+function ddraceBtn(p){
+ const test=!!(p&&p.ddraceTest),ok=test&&!!(p.ddrace||((p.ddraceMap||p.ddraceAsk)&&p.ddraceMate)),solo=!!(p&&p.ddraceSolo);
+ STYLE_SHORT.ddrace=solo?SOLO_SHORT:DUO_SHORT;STYLE_HINT.ddrace=solo?SOLO_HINT:DUO_HINT;
+ const title=ok&&!p.ddraceMap&&!p.ddrace?t('Трасса ищется по нажатию'):ok?STYLE_HINT.ddrace:solo&&p.ddraceTeamMap?t('Эта карта требует команду минимум из двух: один бот на ней не стартует'):p&&p.ddraceSecond?t('Ждёт первого бота: рейс включается у него'):p&&p.ddraceBuilding?t('Ищу рейс-трассу этой карты…'):solo?t('На этой карте нет рейс-трассы'):p&&(p.ddraceMap||p.ddraceAsk)&&!p.ddraceMate?t('Нужен второй бот (дамми) на этом сервере'):t('На этой карте нет рейс-трассы или нет второго бота');
+ return{test,ok,solo,title:p&&p.ddraceRisky?title+'. '+t('Трасса ненадёжная'):title};
+}
+
+function ddraceLabel(b,solo){
+ if(!solo&&b.dataset.solo!=='1')return;
+ b.dataset.solo='1';
+ const w=solo?SOLO_SHORT:DUO_SHORT,el=(b.querySelector&&b.querySelector('span'))||b;
+ const text=el===b?w:w.charAt(0).toUpperCase()+w.slice(1);
+ if(el.textContent!==text)el.textContent=text;
+}
 for(const b of document.querySelectorAll('#modeseg [data-mode]'))b.addEventListener('click',()=>void botCmd(MODE_CMD[b.dataset.mode],true));
 for(const b of document.querySelectorAll('#wbseg [data-wb]'))b.addEventListener('click',()=>void botCmd('!wb '+b.dataset.wb,true));
 for(const b of document.querySelectorAll('#styleseg [data-style]'))b.addEventListener('click',()=>void botCmd('!style '+b.dataset.style,true));
@@ -262,8 +278,9 @@ const pbTap=(from,to)=>{const b=$(from);if(b)b.addEventListener('click',()=>{con
 pbTap('#pbpause','#tpause');pbTap('#pbstop','#sstoggle');pbTap('#pbclip','#aclip');
 
 const nextStyle=(avail,cur)=>avail.length===0?null:avail[(avail.indexOf(cur)+1)%avail.length];
+function raceAsked(){return !!(panel&&panel.ddraceAsk&&!panel.ddrace)}
 if($('#pbstyle'))$('#pbstyle').addEventListener('click',()=>{
- const bs=[...document.querySelectorAll('#sbtns [data-style]')].filter((b)=>!b.disabled);
+ const bs=[...document.querySelectorAll('#sbtns [data-style]')].filter((b)=>!b.disabled&&!(b.dataset.style==='ddrace'&&raceAsked()));
  const cur=bs.find((b)=>b.classList.contains('on')),want=nextStyle(bs.map((b)=>b.dataset.style),cur?cur.dataset.style:'');
  const b=bs.find((x)=>x.dataset.style===want);if(b)b.click();
 });
@@ -360,17 +377,20 @@ function renderPanel(s){
 
  const raceTest=!!(panel&&panel.raceTest),raceOk=raceTest&&!!(panel.raceMap||panel.race);
 
- const goresTest=!!(panel&&panel.goresTest),goresOk=goresTest&&!!(panel.goresMap||panel.gores);
- const style=panel&&panel.race?'race':panel&&panel.gores?'gores':panel&&panel.inDuel?'duel':hasWb&&wb!=='off'?'wb':'default';
+ const goresOk=!!(panel&&(panel.goresMap||panel.gores));
+
+ const dd=ddraceBtn(panel),ddraceTest=dd.test,ddraceOk=dd.ok;
+ const style=panel&&panel.race?'race':panel&&panel.ddrace?'ddrace':panel&&panel.gores?'gores':panel&&panel.inDuel?'duel':hasWb&&wb!=='off'?'wb':'default';
  for(const b of document.querySelectorAll('#styleseg [data-style],#sbtns [data-style]')){const on=b.dataset.style===style;b.classList.toggle('on',on);b.setAttribute('aria-pressed',String(on))}
  for(const wbBtn of document.querySelectorAll('#styleseg [data-style=wb],#sbtns [data-style=wb]')){wbBtn.disabled=!hasWb;wbBtn.title=hasWb?STYLE_HINT.wb:t('На этой карте нет ВБ, который бот знает')}
  for(const rb of document.querySelectorAll('#styleseg [data-style=race],#sbtns [data-style=race]')){rb.hidden=!raceTest;rb.disabled=!raceOk;rb.title=raceOk?STYLE_HINT.race:t('Эта карта не похожа на гонку: нет старта и финиша или есть ВБ')}
- for(const gb of document.querySelectorAll('#styleseg [data-style=gores],#sbtns [data-style=gores]')){gb.hidden=!goresTest;gb.disabled=!goresOk;gb.title=goresOk?STYLE_HINT.gores:t('На этой карте нет gores-трассы от спавна до финиша')}
- for(const sb of document.querySelectorAll('#sbtns [data-style]'))sb.disabled=s.phase!=='online'||(sb.dataset.style==='wb'&&!hasWb)||(sb.dataset.style==='race'&&!raceOk)||(sb.dataset.style==='gores'&&!goresOk);
+ for(const gb of document.querySelectorAll('#styleseg [data-style=gores],#sbtns [data-style=gores]')){gb.hidden=!goresOk;gb.disabled=!goresOk;gb.title=goresOk?STYLE_HINT.gores:t('На этой карте нет gores-трассы от спавна до финиша')}
+ for(const db of document.querySelectorAll('#styleseg [data-style=ddrace],#sbtns [data-style=ddrace]')){db.hidden=!ddraceTest;db.disabled=!ddraceOk;db.title=dd.title;ddraceLabel(db,dd.solo)}
+ for(const sb of document.querySelectorAll('#sbtns [data-style]'))sb.disabled=s.phase!=='online'||(sb.dataset.style==='wb'&&!hasWb)||(sb.dataset.style==='race'&&!raceOk)||(sb.dataset.style==='gores'&&!goresOk)||(sb.dataset.style==='ddrace'&&!ddraceOk);
  for(const duelBtn of document.querySelectorAll('#styleseg [data-style=duel],#sbtns [data-style=duel]'))duelBtn.classList.toggle('auto',!!(panel&&panel.inDuel&&panel.duelMode==='auto'));
  const shint=$('#shint');if(shint)shint.textContent=STYLE_HINT[style];
  const pbl=$('#pbstylel');if(pbl)pbl.textContent=STYLE_SHORT[style];
- const pbst=$('#pbstyle');if(pbst){pbst.disabled=s.phase!=='online';pbst.title=raceTest&&goresTest?t('Сменить игру: дефолт, ВБ, дуэль, гонка, горес'):goresTest?t('Сменить игру: дефолт, ВБ, дуэль, горес'):raceTest?t('Сменить игру: дефолт, ВБ, дуэль, гонка'):t('Сменить игру: дефолт, ВБ, дуэль')}
+ const pbst=$('#pbstyle');if(pbst){pbst.disabled=s.phase!=='online';pbst.title=t('Сменить игру: {list}',{list:[STYLE_SHORT.default,STYLE_SHORT.wb,STYLE_SHORT.duel,...(raceTest?[STYLE_SHORT.race]:[]),...(goresOk?[STYLE_SHORT.gores]:[]),...(ddraceOk&&!raceAsked()?[STYLE_SHORT.ddrace]:[])].join(', ')})}
  $('#wbrow').hidden=style!=='wb';
  for(const b of document.querySelectorAll('#wbseg [data-wb]'))b.classList.toggle('on',b.dataset.wb===wb);
  const pin=panel&&panel.pinnedTarget;
@@ -558,11 +578,9 @@ async function pullLaunch(){
  try{const l=await(await fetch('/api/launch')).json();
   igState.launch=l;
 
-  if(!launchDirty){
-   for(const k of ['server','name','clan','skin','ddnetData','dummyName'])if($('#s_'+k))$('#s_'+k).value=l[k]||'';
-   if($('#s_dummy'))$('#s_dummy').checked=l.dummy==='on';
-   if($('#s_skinDownload'))$('#s_skinDownload').checked=l.skinDownload!=='off';
-  }
+  for(const k of ['server','name','clan','skin','ddnetData','dummyName'])if(!launchDirtyKeys.has(k)&&$('#s_'+k))$('#s_'+k).value=l[k]||'';
+  if(!launchDirtyKeys.has('dummy')&&$('#s_dummy'))$('#s_dummy').checked=l.dummy==='on';
+  if(!launchDirtyKeys.has('skinDownload')&&$('#s_skinDownload'))$('#s_skinDownload').checked=l.skinDownload!=='off';
   if($('#s_ddnetData')&&!l.ddnetData)$('#s_ddnetData').placeholder=l.ddnetDataFound?t('найдено: {dir}',{dir:l.ddnetDataFound}):t('не нашёл: впиши путь к папке data');
   if($('#s_gfx'))$('#s_gfx').textContent=(l.ddnetDataNote?tr(l.ddnetDataNote)+(l.ddnetDataFound?t('; нашёл сам: {dir}',{dir:l.ddnetDataFound}):'')+'. ':'')+(l.ddnetGraphics?t('графика DDNet найдена'):t('графики DDNet нет, рисую своей'));
   loadAssets(l);
@@ -570,21 +588,46 @@ async function pullLaunch(){
 }
 
 pullLaunch();
-for(const k of ['server','name','clan','skin','ddnetData','dummyName']){const e=$('#s_'+k);if(e)e.addEventListener('input',()=>{launchDirty=true})}
-for(const k of ['dummy','skinDownload']){const e=$('#s_'+k);if(e)e.addEventListener('change',()=>{launchDirty=true})}
+for(const k of ['server','name','clan','skin','ddnetData','dummyName']){const e=$('#s_'+k);if(e)e.addEventListener('input',()=>{launchDirtyKeys.add(k)})}
+for(const k of ['dummy','skinDownload']){const e=$('#s_'+k);if(e)e.addEventListener('change',()=>{launchDirtyKeys.add(k)})}
 
-async function launchPost(body){
+async function launchPost(body){return (await launchSend(body)).bad}
+
+async function launchSend(body){
  const ok=t('сохранено, применится после перезапуска');
- try{const r=await(await fetch('/api/launch',{method:'POST',body:JSON.stringify(body)})).json();return r&&typeof r.reply==='string'&&r.reply?(r.reply!==ok&&tr(r.reply)!==ok?tr(r.reply):''):t('не сохранилось')}catch{return t('не сохранилось')}
+ try{const r=await(await fetch('/api/launch',{method:'POST',body:JSON.stringify(body)})).json();return {bad:r&&typeof r.reply==='string'&&r.reply?(r.reply!==ok&&tr(r.reply)!==ok?tr(r.reply):''):t('не сохранилось'),r:r||{}}}catch{return {bad:t('не сохранилось'),r:{}}}
 }
+
+const RESTART_WORDS={server:t('сервер'),password:t('пароль сервера'),brain:t('мозг'),proxy:t('прокси'),dummyProxy:t('прокси второго бота'),lan:t('доступ с телефона'),dummy:t('второй бот'),dummyName:t('ник второго бота'),dummyClan:t('клан второго бота'),dummySkin:t('скин второго бота'),name:t('ник'),clan:t('клан'),skin:t('скин')};
+const restartWords=(list)=>(Array.isArray(list)?list:[]).map((k)=>RESTART_WORDS[k]||String(k)).join(', ');
+
+const lanPage=typeof location.hostname==='string'&&location.hostname!==''&&!/^(?:127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname);
+function showRestart(list){
+ const box=$('#rbar');if(!box)return;
+ const l=Array.isArray(list)?list:[];
+ box.hidden=l.length===0;
+ if(l.length)$('#rbartext').textContent=t('Ждут перезапуска: {what}',{what:restartWords(l)})+(lanPage?'. '+t('после перезапуска введи код снова'):'');
+}
+
+if($('#rbarbtn'))$('#rbarbtn').addEventListener('click',async()=>{
+ const b=$('#rbarbtn');b.disabled=true;
+ await botCmd('!restart',true);
+ setTimeout(()=>{b.disabled=false},3000);
+});
 async function saveLaunch(){
- const body={};for(const k of ['server','name','clan','skin','ddnetData','dummyName'])if($('#s_'+k))body[k]=$('#s_'+k).value.trim();
- if($('#s_dummy'))body.dummy=$('#s_dummy').checked?'on':'off';
- if($('#s_skinDownload'))body.skinDownload=$('#s_skinDownload').checked?'on':'off';
- launchDirty=false;
+ const body={};for(const k of ['server','name','clan','skin','ddnetData','dummyName'])if(launchDirtyKeys.has(k)&&$('#s_'+k))body[k]=$('#s_'+k).value.trim();
+ if(launchDirtyKeys.has('dummy')&&$('#s_dummy'))body.dummy=$('#s_dummy').checked?'on':'off';
+ if(launchDirtyKeys.has('skinDownload')&&$('#s_skinDownload'))body.skinDownload=$('#s_skinDownload').checked?'on':'off';
+ launchDirtyKeys.clear();
  try{const r=await(await fetch('/api/launch',{method:'POST',body:JSON.stringify(body)})).json();
-  const said=r.reply?tr(r.reply):t('сохранено');
-  $('#s_note').textContent=said;if($('#s_gfx'))$('#s_gfx').textContent=said;}catch{$('#s_note').textContent=t('не сохранилось')}
+
+  const ok=t('сохранено, применится после перезапуска');
+  const saved=!!r&&typeof r.reply==='string'&&(r.reply===ok||tr(r.reply)===ok);
+  const wait=r&&Array.isArray(r.restart)?r.restart:[];
+  const refused=r&&r.applied?Object.values(r.applied).map((x)=>identityReply(String(x))).find((x)=>x.state==='error'):undefined;
+  const said=!saved?(r&&r.reply?tr(r.reply):t('не сохранилось')):refused?igWhy(refused.text):wait.length?t('сохранено; после перезапуска: {what}',{what:restartWords(wait)}):r.applied&&Object.keys(r.applied).length?t('сохранено и применено'):t('сохранено');
+  $('#s_note').textContent=said;if($('#s_gfx'))$('#s_gfx').textContent=said;
+  if(saved)showRestart(wait);}catch{$('#s_note').textContent=t('не сохранилось')}
  pullLaunch();
 }
 
@@ -700,6 +743,8 @@ function showPcWarn(pc){
  $('#pcwfiles').hidden=files.length===0;
 }
 if($('#pcwhide'))$('#pcwhide').addEventListener('click',()=>{pcHidden=true;$('#pcwarn').hidden=true});
+
+const GORES_SPIN=['\u280b','\u2819','\u2839','\u2838','\u283c','\u2834','\u2826','\u2827','\u2807','\u280f'];
 async function tick(){
  if(document.hidden)return;
  let d;try{d=await(await fetch('/api')).json()}catch{return}
@@ -708,6 +753,7 @@ async function tick(){
  if(d.boot&&d.boot!==boot){if(boot!==''){seenAt.clear();voteSeen=0;chatSeen=-1;logKey='';soundSeq=-1;pullCmdNames()}boot=d.boot}
  const s=d.status,on=s.phase==='online';lastStatus=s;lastVersion=d.version||'';
  showPcWarn(s.pcCheck);
+ showRestart(d.restart);
  $('#dot').className='dot '+(on?'on':s.phase==='connecting'?'':'off');
  $('#head').textContent=s.name+' · '+(on?s.server:(s.offlineReason||s.phase));
  $('.tabs .who').title=$('#head').textContent;
@@ -731,8 +777,14 @@ async function tick(){
   pe.title=pth.state==='failed'?t('Библиотеку путей для этой карты построить не вышло, бот ходит как раньше (подробности в журнале)'):pth.state==='done'?t('Пути для этой карты построены и проверены: столько проходов из проверенных бот идёт своим поиском пути; остальные он идёт как раньше, потому что в проверке поиск не лучше'):t('Бот строит библиотеку путей для этой карты у себя в фоне и пока ходит как раньше');
  }
 
- const gsv=s.goresSolve;
- for(const gid of ['#stgores','#sstgores']){const ge=$(gid);if(!ge)continue;ge.hidden=!gsv;if(!gsv)continue;ge.textContent=gsv.text;ge.className='chip '+(gsv.state==='failed'?'slow':gsv.state==='done'?'free':'frozen')}
+ const gsv=s.goresSolve,gp=gsv&&gsv.progress;
+ const gline=!gsv?'':gp?drawSolveLine(gp,t,GORES_SPIN)+(gsv.stuckMs!==undefined?' -- '+t('застрял на участке {n} уже {m} мин',{n:gsv.done+1,m:Math.floor(gsv.stuckMs/60000)}):''):gsv.text;
+ const gbar=!!gp&&gp.percent!==undefined&&gp.silentMs===undefined;
+ for(const gid of ['#stgores','#sstgores']){const ge=$(gid);if(!ge)continue;ge.hidden=!gsv;if(!gsv)continue;ge.textContent=gline;
+  ge.className='chip'+(gbar?' gbar':'')+' '+(gsv.state==='failed'||(gp&&gp.silentMs!==undefined)?'slow':gsv.state==='done'?'free':'frozen');
+  ge.style.setProperty('--gp',gbar?Math.min(100,Math.max(0,gp.percent)).toFixed(1)+'%':'0%');
+
+  ge.title=gp?gline+'\n'+(gsv.state==='done'?gsv.text+'\n':'')+t('Поиск маршрута этой карты идёт в фоне: процент -- докуда по трассе дошёл проверенный маршрут; значок крутится, пока поток поиска жив'):''}
 
  const lg=s.lag,cpu=$('#stcpu');
  if(cpu){const slow=on&&!!lg&&lg.hint===true;cpu.hidden=!slow;if(slow)cpu.title=s.strong
@@ -852,7 +904,8 @@ function completer(field,tipEl){
    let hits=pool.filter((c)=>c.toLowerCase().startsWith(low));
    if(!hits.length&&!isCmd&&word.length>=2)hits=pool.filter((c)=>c.toLowerCase().includes(low));
    if(!hits.length){tipEl.textContent=isCmd?t('нет такой команды'):t('никого с таким ником');return true}
-   st={list:hits,i:-1,head:v.slice(0,v.length-word.length)};
+   const head=v.slice(0,v.length-word.length);
+   st={list:isCmd?hits:hits.map((h)=>nickAt(head,h)),i:-1,head};
    }
   }
   st.i=(st.i+(e.shiftKey?-1:1)+st.list.length)%st.list.length;
@@ -863,13 +916,15 @@ function completer(field,tipEl){
  };
 }
 
+function nickAt(head,name){const h=head.trim();return h===''&&/^\s*[!?\/]/.test(name)||/^[!?]d$/i.test(h)?'@'+name:name}
 function insertNick(name){
  const f=chatOpen?chatField:$('#i');
  const v=f.value,at=typeof f.selectionStart==='number'&&document.activeElement===f?f.selectionStart:v.length;
  const before=v.slice(0,at),after=v.slice(at);
  const pad=before===''||/\s$/.test(before)?'':' ';
- f.value=before+pad+name+' '+after;
- f.focus();const pos=(before+pad+name+' ').length;try{f.setSelectionRange(pos,pos)}catch{}
+ const nick=nickAt(before,name);
+ f.value=before+pad+nick+' '+after;
+ f.focus();const pos=(before+pad+nick+' ').length;try{f.setSelectionRange(pos,pos)}catch{}
  f.dispatchEvent(new Event('input'));
 }
 const chatField=$('#chatfield');
@@ -1910,8 +1965,8 @@ function igBuildBot(r){
  const body=igEl('div','ig-body');r.body=body;box.append(body);
  const style=igRow(body,t('режим'));
 
- r.seg.style=igSeg(style,[['default',t('обычный')],['wb',t('ВБ')],['duel',t('дуэль')],['race',t('гонка')],['gores',t('горес')]],(v)=>igSend(igState.sel,'!style '+v));
- r.seg.style.btns.race.hidden=true;r.seg.style.btns.gores.hidden=true;
+ r.seg.style=igSeg(style,[['default',t('обычный')],['wb',t('ВБ')],['duel',t('дуэль')],['race',t('гонка')],['gores',t('горес')],['ddrace',t('рейс с дамми')]],(v)=>igSend(igState.sel,'!style '+v));
+ r.seg.style.btns.race.hidden=true;r.seg.style.btns.gores.hidden=true;r.seg.style.btns.ddrace.hidden=true;
  const side=igRow(body,t('сторона'));
  r.seg.wb=igSeg(side,[['auto',t('авто')],['left',t('левый ВБ')],['right',t('правый ВБ')]],(v)=>igSend(igState.sel,'!wb '+v));
  const doing=igRow(body,t('делать'));
@@ -1993,6 +2048,15 @@ async function igIdentity(who,field,v){
   const bad=await launchPost(save);
   if(bad)igNote(bad,'bad');else igNote(t('ник второго бота сменится при следующем запуске'));
   pullLaunch();return;
+ }
+
+ if(who==='b'&&save){
+  const key=Object.keys(save)[0];
+  const {bad,r}=await launchSend(save);
+  if(bad){igNote(bad,'bad');pullLaunch();igRender();return}
+  const sec=igSaid(String(r.applied&&r.applied[key]!==undefined?r.applied[key]:'identity: saved'));
+  if(sec.state!=='error')igState.pend[who+':'+field]={v,until:Date.now()+(sec.seconds+4)*1000};
+  pullLaunch();igRender();return;
  }
  const line='!'+({nick:'nick',clan:'clan',skin:'skin'})[field]+' '+(v===''?(field==='clan'?'-':'default'):v);
  const reply=await botCmd(botLine(who,line),false);
@@ -2244,12 +2308,13 @@ function igRender(){
   const hasWb=!!(sel.panel&&sel.panel.wbMode!==null&&sel.panel.wbMode!==undefined);
   const style=styleOf(sel.panel);
 
-  const pn=sel.panel||{},raceOk=!!(pn.raceMap||pn.race),goresOk=!!(pn.goresMap||pn.gores);
+  const pn=sel.panel||{},raceOk=!!(pn.raceMap||pn.race),goresOk=!!(pn.goresMap||pn.gores),dd=ddraceBtn(pn),ddraceOk=dd.ok;
   const sb=r.seg.style.btns;
-  sb.race.hidden=!pn.raceTest;sb.gores.hidden=!pn.goresTest;
+  sb.race.hidden=!pn.raceTest;sb.gores.hidden=!goresOk;sb.ddrace.hidden=!dd.test;
+  sb.ddrace.title=dd.title;ddraceLabel(sb.ddrace,dd.solo);
   sb.race.title=raceOk?STYLE_HINT.race:t('Эта карта не похожа на гонку: нет старта и финиша или есть ВБ');
   sb.gores.title=goresOk?STYLE_HINT.gores:t('На этой карте нет gores-трассы от спавна до финиша');
-  r.seg.style.set(style,[...(hasWb?[]:['wb']),...(raceOk?[]:['race']),...(goresOk?[]:['gores'])]);
+  r.seg.style.set(style,[...(hasWb?[]:['wb']),...(raceOk?[]:['race']),...(goresOk?[]:['gores']),...(ddraceOk?[]:['ddrace'])]);
   r.seg.wb.set(style==='wb'&&sel.panel?sel.panel.wbMode:'',hasWb?[]:['auto','left','right']);
   r.seg.mode.set(modeOf(sel),[]);
   r.tdd.refresh();

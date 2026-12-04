@@ -11,12 +11,19 @@ import { SCENE_CACHE_DIR, parseSceneAsync } from "./webMap.ts";
 import type { ParsedScene } from "./webMap.ts";
 import { pageScript } from "./webPage.ts";
 import { isAuto } from "./serverPick.ts";
+import { identityRefused, launchLiveLines } from "./restart.ts";
 import { canonIp } from "./ipv6.ts";
 import { testProxy } from "./socksUdp.ts";
 import type { ProxyTest } from "./socksUdp.ts";
-import { CmdLimiter, LAN_COOKIE, LanGate, langOfHeader, lanHostOk, loginPage, parseCookies, privateAddresses, sessionCookie, validLanCode } from "./lan.ts";
+import { pageProof, phonePage, proofNonce, underKey } from "./pageKey.ts";
+import { PHONE_DUMMY, phoneDummy, phoneLaunch, phoneLine } from "./phone.ts";
+import { withPhoneCard } from "./phoneCard.ts";
+import { withPhoneTouch } from "./phoneTouch.ts";
+import { withPhoneFit } from "./phoneFit.ts";
+import { CmdLimiter, LAN_COOKIE, LanGate, formatLanCode, langOfHeader, lanHostOk, loginPage, parseCookies, privateAddresses, sessionCookie, validLanCode, waitText } from "./lan.ts";
 import { qrSvg } from "./qr.ts";
 import { EN, getLang, makeT, t } from "../i18n.ts";
+import { drawSolveLine, durationOf } from "./solveProgress.ts";
 import type { Lang } from "../i18n.ts";
 
 const LAUNCH_FILE = "settings.json";
@@ -175,6 +182,8 @@ export type WebBot = {
 
   handleConsole: (line: string) => string | Promise<string>;
 
+  phoneReport?: (raw: unknown) => unknown;
+
   liveMap: () => LiveMap | null;
   liveFrame: () => LiveFrame | null;
 
@@ -202,6 +211,8 @@ export type WebBot = {
   mapData?: () => { name: string; bytes: Uint8Array } | null;
 
   emoticons?: () => { id: number; e: number; age: number }[];
+
+  restartNeeded?: () => string[];
 };
 
 type ClientLike = {
@@ -231,6 +242,10 @@ export type WebOptions = {
   lanStore?: { read: () => { code?: string }; write: (patch: Record<string, unknown>) => void };
 
   cmdLimiter?: CmdLimiter;
+
+  pageKey?: string;
+
+  phone?: boolean;
 };
 
 const settingsStore = {
@@ -329,21 +344,24 @@ const DUEL_ROWS = 50;
 
 const APP_COLOR = "#12161c";
 const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" fill="${APP_COLOR}"/><g fill="none" stroke="#3b82f6" stroke-width="41"><circle cx="256" cy="256" r="107.5"/><circle cx="256" cy="256" r="184.3"/></g><circle cx="256" cy="256" r="51" fill="#fff"/></svg>`;
-const APP_MANIFEST = JSON.stringify({
+
+const appManifest = (root: string): string => JSON.stringify({
   name: "DDNet AI",
   short_name: "DDNet AI",
-  start_url: "/",
-  scope: "/",
+  start_url: root === "" ? "." : root,
+  scope: root === "" ? "." : root,
   display: "standalone",
   display_override: ["fullscreen", "standalone"],
   background_color: APP_COLOR,
   theme_color: APP_COLOR,
   icons: [
-    { src: "/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any" },
-    { src: "/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any" },
-    { src: "/icon.svg", sizes: "any", type: "image/svg+xml" },
+    { src: `${root}icon-192.png`, sizes: "192x192", type: "image/png", purpose: "any" },
+    { src: `${root}icon-512.png`, sizes: "512x512", type: "image/png", purpose: "any" },
+    { src: `${root}icon.svg`, sizes: "any", type: "image/svg+xml" },
   ],
 });
+const APP_MANIFEST = appManifest("/");
+const APP_MANIFEST_PHONE = appManifest("");
 
 const ICON_PAL = [[255, 255, 255], [59, 130, 246], [18, 22, 28]];
 const appIcons = new Map<number, Buffer>();
@@ -425,6 +443,18 @@ export class StatsHistory {
   }
 }
 
+export const EMOTE_MAX_ID = 255;
+export const EMOTE_KEEP = 128;
+export function rememberEmote(emotes: Map<number, { e: number; at: number }>, m: { client_id?: unknown; emoticon?: unknown } | undefined | null, now: number): void {
+  const id = m?.client_id;
+  if (typeof id !== "number" || !Number.isInteger(id) || id < 0 || id > EMOTE_MAX_ID) return;
+  emotes.delete(id);
+  emotes.set(id, { e: m?.emoticon as number, at: now });
+  if (emotes.size <= EMOTE_KEEP) return;
+  for (const [k, v] of emotes) if (now - v.at > 2500) emotes.delete(k);
+  while (emotes.size > EMOTE_KEEP) emotes.delete(emotes.keys().next().value as number);
+}
+
 export function startWebUi(bot: WebBot, port: number, version: string, opts: WebOptions = {}): Promise<WebUi> {
 
   const lines: (BotLine & { seq: number })[] = [];
@@ -464,9 +494,7 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
     if (c !== heard) {
       heard = c;
       try {
-        c.on("emote", (m) => {
-          if (typeof m?.client_id === "number" && m.client_id >= 0) emotes.set(m.client_id, { e: m.emoticon, at: Date.now() });
-        });
+        c.on("emote", (m) => rememberEmote(emotes, m, Date.now()));
       } catch {
 
       }
@@ -555,6 +583,14 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
     if (lines.length > MAX_LINES) lines.shift();
   };
 
+  const restartNeededNow = (): string[] => {
+    try {
+      return bot.restartNeeded?.() ?? [];
+    } catch {
+      return [];
+    }
+  };
+
   const portNow = (): number => {
     const addr = server.address();
     return typeof addr === "object" && addr !== null ? addr.port : port;
@@ -591,7 +627,7 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
     listening: lanServers.length > 0,
     port: portNow(),
     urls: lanAddrs.map((a) => `http://${a}:${portNow()}/`),
-    code: lanAsked && gate !== null ? gate.code : "",
+    code: lanAsked && gate !== null ? formatLanCode(gate.code) : "",
   });
 
   const refuse = (res: http.ServerResponse, status: number, body: string, type = "text/plain; charset=utf-8", extra: http.OutgoingHttpHeaders = {}): void => {
@@ -601,6 +637,7 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
 
   const handleLan = (req: http.IncomingMessage, res: http.ServerResponse): void => {
     res.setHeader("x-frame-options", "DENY");
+    res.setHeader("cross-origin-resource-policy", "same-origin");
     res.setHeader("x-content-type-options", "nosniff");
     res.setHeader("referrer-policy", "no-referrer");
     const g = gate;
@@ -631,7 +668,7 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
           return;
         }
         if (r.rotated) push({ kind: "event", text: t("код для телефона заменён: слишком много неверных попыток") });
-        if (r.globalLock) push({ kind: "event", text: t("вход с телефона закрыт на 10 минут: много неверных кодов с {ip}", { ip }) });
+        if (r.globalLock) push({ kind: "event", text: t("вход с телефона закрыт на {time}: много неверных кодов с {ip} («Новый код» открывает его сразу)", { time: waitText(t, r.retryAfter), ip }) });
         if (r.locked || r.retryAfter > 0) refuse(res, 429, page("locked", r.retryAfter), "text/html; charset=utf-8", { "retry-after": String(r.retryAfter) });
         else refuse(res, 401, page("wrong"), "text/html; charset=utf-8");
       });
@@ -645,6 +682,8 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
   };
 
   const handle = (req: http.IncomingMessage, res: http.ServerResponse, lan: boolean): void => {
+
+    res.setHeader("cross-origin-resource-policy", "same-origin");
     if (!allowed(req, lan)) {
       res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
       res.end(t("чужой запрос"));
@@ -660,7 +699,44 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
     }
   };
 
-  const server = http.createServer((req, res) => handle(req, res, false));
+  const pageKey = opts.pageKey;
+  const phoneOwn = (req: http.IncomingMessage): boolean => {
+    const own = `127.0.0.1:${portNow()}`;
+    if (req.headers.host !== own) return false;
+    const origin = req.headers.origin;
+    return req.method === "GET" || req.method === "HEAD" || origin === undefined || origin === `http://${own}`;
+  };
+  const keyDoor = (req: http.IncomingMessage, res: http.ServerResponse, key: string): boolean => {
+    let path = "";
+    let search = "";
+    try {
+      const u = new URL(req.url ?? "/", "http://localhost");
+      path = u.pathname;
+      search = u.search;
+    } catch {
+      path = "";
+    }
+    if (path !== "" && allowed(req, false) && phoneOwn(req)) {
+      const nonce = proofNonce(path);
+      if (nonce !== null && req.method === "GET") {
+        refuse(res, 200, pageProof(key, nonce, portNow()), "text/plain; charset=utf-8", { "referrer-policy": "no-referrer" });
+        return false;
+      }
+      const rest = underKey(path, key);
+      if (rest !== null) {
+        req.url = rest + search;
+        keyedHeaders(res);
+        return true;
+      }
+    }
+    req.resume();
+    refuse(res, 403, "");
+    return false;
+  };
+  const server = http.createServer((req, res) => {
+    if (pageKey !== undefined && !keyDoor(req, res, pageKey)) return;
+    handle(req, res, false);
+  });
 
   const setLan = async (on: boolean): Promise<LanInfo> => {
     if (!on) {
@@ -709,7 +785,7 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
     const url = new URL(req.url ?? "/", "http://localhost");
     if (url.pathname === "/api") {
       res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-      res.end(JSON.stringify({ status: bot.status(), stats: bot.statsLine(), version, boot, cpu: processCpu(), lines: lines.slice(-120) }));
+      res.end(JSON.stringify({ status: bot.status(), stats: bot.statsLine(), version, boot, cpu: processCpu(), lines: lines.slice(-120), restart: restartNeededNow() }));
       return;
     }
     if (url.pathname === "/api/history") {
@@ -720,7 +796,7 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
     }
     if (url.pathname === "/manifest.webmanifest") {
       res.writeHead(200, { "content-type": "application/manifest+json; charset=utf-8", "cache-control": "no-store" });
-      res.end(APP_MANIFEST);
+      res.end(opts.pageKey === undefined ? APP_MANIFEST : APP_MANIFEST_PHONE);
       return;
     }
     if (url.pathname === "/icon.svg") {
@@ -824,7 +900,7 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
 
     if (url.pathname === "/overlay") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-      res.end(OVERLAY_PAGE);
+      res.end(opts.pageKey === undefined ? OVERLAY_PAGE : phonePage(OVERLAY_PAGE));
       return;
     }
     if (url.pathname === "/api/duelnow") {
@@ -1012,12 +1088,20 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
 
     if (url.pathname === "/api/launch") {
       if (req.method === "POST") {
-        void readBody(req, 16 * 1024).then((raw) => {
+
+        if (lan && !cmdLimit.take(parseCookies(req.headers.cookie).get(LAN_COOKIE) ?? "")) {
+          req.resume();
+          refuse(res, 429, JSON.stringify({ reply: t("слишком много команд, подожди секунду"), limited: true }), "application/json; charset=utf-8", { "retry-after": "1" });
+          return;
+        }
+        void readBody(req, 16 * 1024).then(async (raw) => {
           if (raw === null) {
             tooBig(req, res);
             return;
           }
           let reply = t("сохранено, применится после перезапуска");
+
+          const applied: Record<string, string> = {};
           try {
             const body = JSON.parse(raw) as Record<string, unknown>;
             const cur = readLaunchStrict();
@@ -1032,12 +1116,36 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
             if (typeof body.server === "string" && typeof cur.password === "string" && cur.password !== "" && !sameLaunchServer(cur.server, body.server)) {
               cur.password = "";
             }
+            const before: Record<string, unknown> = { ...cur };
             for (const k of ["server", "name", "clan", "skin", "ddnetData", "skinDownload", "dummy", "dummyName", "dummyClan", "dummySkin"]) {
               if (typeof body[k] === "string") cur[k] = body[k] as string;
             }
+
+            if (opts.phone === true && typeof body.dummy === "string") cur[PHONE_DUMMY] = body.dummy;
             writeJsonAtomic(LAUNCH_FILE, JSON.stringify(cur, null, 2));
 
+            if (opts.phone === true && !phoneDummy(undefined, () => false, before) && phoneDummy(undefined, () => false, cur)) {
+              const cost = phoneLine(getLang(), "dummyCost");
+              console.log(`[web] ${cost}`);
+              push({ kind: "event", text: cost });
+            }
+
             if (typeof body.ddnetData === "string") cachedRoot = undefined;
+
+            const status = bot.status() as { dummy?: unknown };
+            const refused: string[] = [];
+            for (const { key, line } of launchLiveLines(before, cur, { dummyRunning: status.dummy !== undefined && status.dummy !== null })) {
+              applied[key] = String((await bot.handleConsole(line)) ?? "");
+              if (identityRefused(applied[key])) refused.push(key);
+            }
+
+            if (refused.length > 0) {
+              for (const k of refused) {
+                if (before[k] === undefined) delete cur[k];
+                else cur[k] = before[k] as string;
+              }
+              writeJsonAtomic(LAUNCH_FILE, JSON.stringify(cur, null, 2));
+            }
           } catch (err) {
             console.error("[web] launch:", err);
 
@@ -1045,11 +1153,12 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
             reply = t("внутренняя ошибка, подробности в логе бота") + (typeof code === "string" ? ` (${code})` : "");
           }
           res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ reply }));
+          res.end(JSON.stringify({ reply, applied, restart: restartNeededNow() }));
         });
         return;
       }
-      const cur = readLaunch();
+
+      const cur = opts.phone === true ? phoneLaunch(readLaunch()) : readLaunch();
       delete cur.password;
 
       delete (cur as Record<string, unknown>).lanCode;
@@ -1098,7 +1207,11 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
       void (async () => {
         const headers: http.OutgoingHttpHeaders = { "content-type": CONTENT_TYPES[ext] ?? "application/octet-stream", "cache-control": "max-age=3600" };
 
-        if (ext === ".ttf" || ext === ".otf") headers["access-control-allow-origin"] = "*";
+        if (ext === ".ttf" || ext === ".otf") headers.vary = "origin";
+        if ((ext === ".ttf" || ext === ".otf") && req.headers.origin === "app://shell") {
+          headers["access-control-allow-origin"] = "app://shell";
+          headers["cross-origin-resource-policy"] = "cross-origin";
+        }
 
         const foreign = req.headers["sec-fetch-site"] === "cross-site";
         const mayDownload = !foreign || CORE_DATA.includes(rel);
@@ -1226,6 +1339,30 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
       res.end(JSON.stringify(bot.configInfo?.() ?? {}));
       return;
     }
+
+    if (url.pathname === "/api/phone" && req.method === "POST" && !lan && opts.pageKey !== undefined) {
+      void readBody(req, 1000).then((raw) => {
+        if (raw === null) {
+          tooBig(req, res);
+          return;
+        }
+        let out: unknown = { ok: false };
+        let said: unknown;
+        try {
+          said = JSON.parse(raw);
+        } catch {
+
+        }
+        try {
+          if (said !== undefined) out = bot.phoneReport?.(said) ?? out;
+        } catch (err) {
+          console.error("[web] phone:", err);
+        }
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        res.end(JSON.stringify(out));
+      });
+      return;
+    }
     if (url.pathname === "/cmd" && req.method === "POST") {
 
       if (lan && !cmdLimit.take(parseCookies(req.headers.cookie).get(LAN_COOKIE) ?? "")) {
@@ -1259,7 +1396,7 @@ export function startWebUi(bot: WebBot, port: number, version: string, opts: Web
     const asked = url.searchParams.get("lang");
     const lang: Lang = asked === "en" ? "en" : asked === "ru" ? "ru" : getLang();
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": lan ? FRAME_ANCESTORS_LAN : FRAME_ANCESTORS });
-    res.end(pageFor(lang));
+    res.end(opts.pageKey === undefined ? pageFor(lang) : phonePageFor(lang));
   };
 
   let lanBusy: Promise<unknown> = Promise.resolve();
@@ -1355,6 +1492,29 @@ function sendFile(res: http.ServerResponse, file: string, headers: http.Outgoing
 const PAGE_DIR = new URL("./page/", import.meta.url);
 const pages = new Map<Lang, string>();
 
+const phonePages = new Map<Lang, string>();
+function phonePageFor(lang: Lang): string {
+  const have = phonePages.get(lang);
+  if (have !== undefined) return have;
+
+  const page = withPhoneFit(withPhoneTouch(withPhoneCard(phonePage(pageFor(lang)), lang), lang), lang);
+  phonePages.set(lang, page);
+  return page;
+}
+
+function keyedHeaders(res: http.ServerResponse): void {
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("referrer-policy", "no-referrer");
+  const writeHead = res.writeHead.bind(res) as (...a: unknown[]) => http.ServerResponse;
+  const keep = (h: unknown): unknown => {
+    if (typeof h !== "object" || h === null || Array.isArray(h)) return h;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(h)) if (k.toLowerCase() !== "cache-control" && k.toLowerCase() !== "referrer-policy") out[k] = v;
+    return out;
+  };
+  res.writeHead = ((...a: unknown[]) => writeHead(...a.map(keep))) as typeof res.writeHead;
+}
+
 function pageFor(lang: Lang): string {
   const have = pages.get(lang);
   if (have !== undefined) return have;
@@ -1379,7 +1539,8 @@ export function buildPage(lang: Lang, read: (name: string) => string): string {
   } catch {
 
   }
-  const script = `const LANG=${JSON.stringify(lang)};\nconst EN=${JSON.stringify(EN)};\nconst NEWS=${JSON.stringify(news)};\nconst TEST_BUILD=${isTestBuild(read)};\nconst {t,tr}=(${makeT.toString()})(EN,LANG);\n${viewOpts.toString()}\n${pageScript()}\n${read("page.js")}`;
+
+  const script = `const LANG=${JSON.stringify(lang)};\nconst EN=${JSON.stringify(EN)};\nconst NEWS=${JSON.stringify(news)};\nconst TEST_BUILD=${isTestBuild(read)};\nconst {t,tr}=(${makeT.toString()})(EN,LANG);\n${viewOpts.toString()}\n${durationOf.toString()}\n${drawSolveLine.toString()}\n${pageScript()}\n${read("page.js")}`;
   const page = read("index.html")
     .replace('<html lang="ru">', () => `<html lang="${lang}"${lang === "en" ? ' class="i18n-wait"' : ""}>`)
     .replace("</head>", () => `<style>${read("page.css")}</style></head>`)

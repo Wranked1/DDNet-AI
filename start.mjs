@@ -40,6 +40,9 @@ for (let i = 0; i < argv.length; i++) {
   flags[key] = value;
 }
 
+const CONTROL_NONCE = /^\S+$/.test(process.env.DDNET_AI_CONTROL_NONCE ?? "") ? process.env.DDNET_AI_CONTROL_NONCE : "";
+const controlLine = (kind, rest = "") => console.log([kind, CONTROL_NONCE, rest].filter((p) => p !== "").join(" "));
+
 async function findPolicies() {
   const { OBS_SIZE } = await import("./src/env/obs.ts");
   const { ACTION_SIZE } = await import("./src/env/action.ts");
@@ -68,6 +71,60 @@ async function findPolicies() {
 }
 
 const { parseServer, rememberedValue } = await import("./src/bot/launchSettings.ts");
+
+async function relaunch() {
+  const { spawn } = await import("node:child_process");
+  const { RESTART_EXIT, relaunchArgs } = await import("./src/bot/restart.ts");
+  try {
+    if (stdin.isTTY === true) stdin.setRawMode?.(false);
+    stdin.pause();
+  } catch {
+
+  }
+
+  process.on("uncaughtException", (err) => console.error(err));
+
+  let child = null;
+  let signalled = false;
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(sig, () => {
+      signalled = true;
+      if (process.platform === "win32") return;
+      try {
+        child?.kill(sig);
+      } catch {
+
+      }
+    });
+  }
+
+  try {
+    (await import("node:v8")).setFlagsFromString("--expose-gc");
+    const gc = (await import("node:vm")).runInNewContext("gc");
+    if (typeof gc === "function") setTimeout(() => gc(), 1000).unref();
+  } catch {
+
+  }
+  const args = [...process.execArgv, fileURLToPath(import.meta.url), ...relaunchArgs(argv)];
+  for (;;) {
+    const code = await new Promise((resolve) => {
+      const failed = (err) => {
+        console.error(t("не удалось запустить бота снова: {err}", { err: err instanceof Error ? err.message : String(err) }));
+        resolve(1);
+      };
+      try {
+
+        child = spawn(process.execPath, args, { stdio: ["inherit", "inherit", "inherit", "ipc"], env: { ...process.env, DDNET_AI_LAUNCHER: "restart" } });
+        child.once("error", failed);
+        child.once("exit", (c) => resolve(typeof c === "number" ? c : 1));
+      } catch (err) {
+        failed(err);
+      }
+    });
+    child = null;
+    if (code !== RESTART_EXIT || signalled) process.exit(code === RESTART_EXIT ? 0 : code);
+  }
+}
 
 async function main() {
   const rl = createInterface({ input: stdin, output: stdout });
@@ -158,6 +215,7 @@ ${line(56)}
   const serverText = await ask({ key: "server", text: t("Сервер (ip:порт или auto)") }, "auto");
 
   const { isAuto, fetchMasterOrCache, pickBlockServer, readAvoid } = await import("./src/bot/serverPick.ts");
+  const { terminalSafe } = await import("./src/bot/terminalSafe.ts");
   const avoidFile = path.join(HERE, "runs", "server-avoid.json");
 
   const masterCache = path.join(HERE, "runs", "master-cache.json");
@@ -173,7 +231,7 @@ ${line(56)}
         console.log(t("список серверов DDNet не загрузился: {err}", { err: err instanceof Error ? err.message : String(err) }));
       }
       if (pick !== null) {
-        console.log(t("сервер выбран сам: {name} · {map} · {n} игроков", { name: pick.name, map: pick.map, n: pick.players }));
+        console.log(t("сервер выбран сам: {name} · {map} · {n} игроков", { name: terminalSafe(pick.name), map: terminalSafe(pick.map), n: pick.players }));
         address = pick.address;
         break;
       }
@@ -271,6 +329,11 @@ ${line(56)}
 
   rl.close();
 
+  const { RESTART_EXIT, RESTART_GAP_MS, RESTART_LABELS, RESTART_WINDOW_MS, launchView, noteRestart, readRestartHistory, restartHeld, restartPending, restartVerdict, settingsReader } = await import("./src/bot/restart.ts");
+  const writtenNow = readSettingsFile();
+  const launchedFrom = writtenNow !== null && writtenNow !== DAMAGED ? writtenNow : { ...saved, server: autoServer ? "auto" : serverText, name, clan, skin, password };
+  const launched = launchView(launchedFrom);
+
   const { DdnetBot } = await import("./src/bot/bot.ts");
 
   const { installCrashReport, noteCrashLine } = await import("./src/bot/crashReport.ts");
@@ -278,6 +341,7 @@ ${line(56)}
   const { PLANNER_BOLD } = await import("./src/bot/bot.ts");
   const { RecurrentPolicy } = await import("./src/nn/gru.ts");
   const { lowCpuWanted, strongWanted } = await import("./src/bot/cpuLoad.ts");
+  const { raceSwitchOn } = await import("./src/bot/raceSwitch.ts");
 
   const flagOff = (v) => typeof v === "string" && ["off", "false", "no", "0"].includes(v.trim().toLowerCase());
   const flagOnWord = (v) => typeof v !== "string" || ["", "on", "true", "yes", "1"].includes(v.trim().toLowerCase());
@@ -310,10 +374,36 @@ ${line(56)}
 
   const duoCoop = lowCpuWanted(saved.duoCoop);
 
-  const gores = lowCpuWanted(saved.gores) ? true : undefined;
+  const ddraceTeamLock = saved.ddraceTeamLock === "off" || saved.ddraceTeamLock === false ? false : undefined;
+
+  const duoLead =
+    saved.duoLead === undefined || saved.duoLead === null
+      ? undefined
+      : typeof saved.duoLead === "number" || typeof saved.duoLead === "string"
+        ? saved.duoLead
+        : Number.NaN;
+
+  const duoMainRole = saved.duoMainRole === undefined || saved.duoMainRole === null ? undefined : String(saved.duoMainRole);
+
+  const gores = saved.goresMode === false || (typeof saved.goresMode === "string" && flagOff(saved.goresMode)) ? false : undefined;
+
+  const ddrace = raceSwitchOn(saved.ddrace);
+
+  const soloRace = raceSwitchOn(saved.soloRace);
 
   const announce = !(saved.announce === false || (typeof saved.announce === "string" && flagOff(saved.announce)));
   const announceSeen = saved.announceSeen === "1" || saved.announceSeen === 1 || saved.announceSeen === true;
+
+  const solveChat = lowCpuWanted(saved.solveChat);
+
+  const { isPhone, phoneDummy, phoneLaunch, phoneLine, phoneSearchWanted, searchBudgetMs } = await import("./src/bot/phone.ts");
+  const phone = isPhone(process.platform, flags);
+  const phoneQuiet = phone && !phoneSearchWanted(flags, saved);
+
+  const soloSearchBudgetMs = searchBudgetMs(phoneQuiet, saved);
+
+  const { keyLine, pageKeyFor, pageLink } = await import("./src/bot/pageKey.ts");
+  const pageKey = pageKeyFor(phone, process.env);
 
   const loadFrom = policyFile ?? policies[0];
   let policy;
@@ -377,6 +467,13 @@ ${line(56)}
     mapDir: path.join(HERE, "maps"),
     settingsFile,
     routesDir: path.join(HERE, "runs", "routes"),
+
+    raceHintAsk: true,
+
+    ...(phoneQuiet ? { autoLibrary: false, goresFaster: false } : {}),
+
+    ...(phone && flags["no-netwatch"] === undefined ? { netWatch: true } : {}),
+    ...(soloSearchBudgetMs === undefined ? {} : { soloSearchBudgetMs }),
     lowCpu,
     strong,
     humanlike,
@@ -393,9 +490,15 @@ ${line(56)}
     inputClock,
     mapBest,
     duoCoop,
+    ddraceTeamLock,
+    duoLead,
+    duoMainRole,
     gores,
+    ddrace,
+    soloRace,
     announce,
     announceSeen,
+    solveChat,
     autoServer,
     autoAvoidFile: avoidFile,
     protocolVersion: flags["protocol-version"] === undefined ? undefined : Number(flags["protocol-version"]),
@@ -410,7 +513,10 @@ ${line(56)}
 
   const dummyFlag = flags.dummy;
 
-  const dummyWanted = dummyFlag !== undefined ? !flagOff(dummyFlag) : lowCpuWanted(saved.dummy);
+  const dummyWanted = phone ? phoneDummy(dummyFlag, flagOff, saved) : dummyFlag !== undefined ? !flagOff(dummyFlag) : lowCpuWanted(saved.dummy);
+  if (phone && !dummyWanted && dummyFlag === undefined && lowCpuWanted(saved.dummy)) console.log(phoneLine(getLang(), "pcDummy"));
+
+  const cleanups = [];
   let dummy = null;
   let dummyName = "";
 
@@ -423,7 +529,8 @@ ${line(56)}
     dummyName = dummyNick(name, given);
 
     const flagText = (v) => (typeof v === "string" && v !== "true" ? v.trim() : "");
-    const savedText = (v) => (typeof v === "string" ? v.trim() : "");
+
+    const savedText = (v) => (typeof v === "string" && v.trim() !== "-" ? v.trim() : "");
     dummyClanSet = flagText(flags["dummy-clan"]) || savedText(saved.dummyClan);
     dummySkinSet = flagText(flags["dummy-skin"]) || savedText(saved.dummySkin);
     const dummyClan = dummyClanSet || clan;
@@ -434,7 +541,7 @@ ${line(56)}
     const dir = path.join(HERE, "runs", "dummy");
     const scriptedOnly = !policyFile && !usePlanner;
 
-    const { DummyThread, listUpdates, shareableLists, routeTarget, dummyStatusView } = await import("./src/bot/dummyThread.ts");
+    const { DummyThread, listUpdates, shareableLists, routeTarget, dummyStatusView, DdraceReask } = await import("./src/bot/dummyThread.ts");
     const { nameOnServer } = await import("./src/bot/server.ts");
 
     const dummyNames = [dummyName, nameOnServer(dummyName, true)];
@@ -448,6 +555,8 @@ ${line(56)}
         clan: dummyClan || undefined,
         second: true,
         skin: dummySkin,
+
+        ...(phone && flags["no-netwatch"] === undefined ? { netWatch: true } : {}),
         password: password || undefined,
         proxy: dummyProxy || undefined,
         scripted: scriptedOnly,
@@ -474,7 +583,11 @@ ${line(56)}
         inputClock,
         mapBest,
         duoCoop,
+        ddraceTeamLock,
+        duoLead,
+        duoMainRole,
         gores,
+        ddrace,
 
         goresDir: path.join(HERE, "runs", "routes", "gores"),
 
@@ -510,6 +623,31 @@ ${line(56)}
       dummy.setPartnerWbSide(side?.side ?? null, side?.fixed === true);
     }, 100);
     partnerTimer.unref?.();
+    cleanups.push(() => clearInterval(partnerTimer));
+
+    const ddraceReask = new DdraceReask();
+    bot.onDdrace = (on) => {
+
+      ddraceReask.firstChanged();
+      void dummy.handleConsole(on ? "!style ddrace" : "!style default");
+    };
+
+    bot.onDuo = (m) => dummy.sendDuo(m);
+    dummy.onDuo((m) => bot.duoFromMate(m));
+
+    let ddraceLastReply = "";
+    const ddraceTimer = setInterval(() => {
+      const ds = dummy.status();
+      if (!ddraceReask.due(ds, bot.ddraceActive, bot.ownClientId(), Date.now())) return;
+      void dummy.handleConsole("!style ddrace").then((reply) => {
+
+        if (reply === ddraceLastReply) return;
+        ddraceLastReply = reply;
+        console.log(`[${dummyName}] ${terminalSafe(reply)}`);
+      });
+    }, 1000);
+    ddraceTimer.unref?.();
+    cleanups.push(() => clearInterval(ddraceTimer));
 
     bot.onRelationsSaved = () => {
       const now = shareableLists(bot.relationsInfo(), dummyNames);
@@ -581,7 +719,7 @@ ${line(56)}
         return reply;
       }
 
-      const testFx = /^\s*[!?](edgeskip|keepside|hallgate|wbretry|weakwarm|adaptive|lagparity|inputclock|mapbest|duocoop|gores|announce)\b(?:\s+(on|off))?\s*$/i.exec(lineIn);
+      const testFx = /^\s*[!?](edgeskip|keepside|hallgate|wbretry|weakwarm|adaptive|lagparity|inputclock|mapbest|duocoop|gores|ddrace|announce)\b(?:\s+(on|off))?\s*$/i.exec(lineIn);
       if (testFx !== null) {
         const reply = own(lineIn);
         if (testFx[2] !== undefined) dummy.setTestFeature(testFx[1].toLowerCase(), testFx[2].toLowerCase() === "on");
@@ -612,23 +750,118 @@ ${line(56)}
         });
       }
 
-      return dummy.handleConsole(rest.startsWith("!") || rest.startsWith("?") ? rest : `!${rest}`).then((r) => `${dummyName}: ${r}`);
+      const ddraceWas = bot.ddraceActive || dummy.status().panel?.ddrace === true;
+      return dummy.handleConsole(rest.startsWith("!") || rest.startsWith("?") ? rest : `!${rest}`).then((r) => {
+        const ddraceNote = ddraceReask.ownerLine(rest, r, ddraceWas);
+        return `${dummyName}: ${r}${ddraceNote === null ? "" : `; ${ddraceNote}`}`;
+      });
     };
   }
+
+  const { Telemetry, gatherSecrets } = await import("./src/bot/telemetry.ts");
+  const { commandSpecs } = await import("./src/bot/bot.ts");
+  const { isNetworkDecodeError } = await import("./src/bot/netPatch.ts");
+  const proxyParts = (text) => {
+    const p = text === "" ? null : parseProxy(text);
+    return p !== null && p.ok ? [p.proxy.host, p.proxy.user ?? "", p.proxy.pass ?? ""] : [];
+  };
+  const notDefault = (s) => (typeof s === "string" && s.trim().toLowerCase() !== "default" ? s : "");
+
+  const llmParts = () => {
+    const l = saved.llm;
+    if (l === null || typeof l !== "object") return [];
+    const out = [l.url, l.key].filter((v) => typeof v === "string");
+    try {
+      const u = new URL(String(l.url));
+      out.push(u.host, u.hostname, u.username, u.password);
+    } catch {
+
+    }
+    return out;
+  };
+  let updateKey = "";
+  try {
+    updateKey = readFileSync(path.join(HERE, "update-token.txt"), "utf8").trim();
+  } catch {
+
+  }
+
+  let web = null;
+
+  let stopWhy = null;
+  const telemetry = new Telemetry({
+    root: HERE,
+    settingsFile,
+    flags,
+    env: process.env,
+    stamp: (await import("./src/bot/autoUpdate.ts")).currentVersion(HERE),
+    lang: getLang,
+
+    secrets: () =>
+      gatherSecrets(
+        [name, clan, notDefault(skin), password, dummyName, dummyClanSet, notDefault(dummySkinSet), typeof saved.dummyName === "string" ? saved.dummyName : "", proxy, dummyProxy, autoServer ? "" : serverText, autoServer ? "" : host, updateKey],
+        [
+          () => proxyParts(proxy),
+          () => proxyParts(dummyProxy),
+          llmParts,
+          () => {
+            const me = bot.identityNow();
+            return [me.name, me.clan, notDefault(me.skin)];
+          },
+          () => {
+            const st = bot.status();
+            return [typeof st.owner === "string" ? st.owner : "", typeof st.targetName === "string" ? st.targetName : "", typeof st.panel?.pinnedTarget === "string" ? st.panel.pinnedTarget : ""];
+          },
+        ],
+      ),
+  });
+  telemetry.attachBot(bot);
+  bot.telemetryCommand = (arg) => telemetry.command(arg);
+  bot.onCaughtError = (err) => telemetry.noteError(err, false);
+
+  const onCrashTelemetry = (err) => {
+    if (process.listenerCount("uncaughtException") > 0 && isNetworkDecodeError(err)) return;
+    telemetry.noteError(err, true);
+  };
+  if (flags["no-telemetry"] === undefined) process.on("uncaughtExceptionMonitor", onCrashTelemetry);
+
+  const knownCommands = new Set([...commandSpecs((s) => s, true, true, true).map((c) => c.name), "d"]);
+  const routedConsole = bot.handleConsole;
+  bot.handleConsole = (lineIn) => {
+    telemetry.noteCommand(lineIn, knownCommands);
+    return routedConsole.call(bot, lineIn);
+  };
 
   // Attribution notice required by NOTICE (GPLv3 section 7(b) additional terms): keep it in modified versions.
   console.log(`
 ${line(56)}
   ${C.bl}\u25b8${C.r} ${C.b}${host}:${port}${C.r}  ${C.f}${t("как")}${C.r} ${C.g}${name}${C.r}${clan ? ` ${C.f}[${clan}]${C.r}` : ""}
-  ${C.bl}\u25b8${C.r} ${brainLabel}
+  ${C.bl}\u25b8${C.r} ${brainLabel}${phone ? `\n  ${C.bl}\u25b8${C.r} ${C.f}${phoneLine(getLang(), "banner", { bots: dummyWanted ? 2 : 1, search: !phoneQuiet })}${C.r}` : ""}
   ${C.f}${t("!help: команды   ·   !goto tele: если сервер пускает только через телепорт")}${C.r}
   ${C.f}${t("!clip: сохранить последние 30 секунд   ·   !lang en: English   ·   ctrl+c: выход")}${C.r}
   ${C.f}${t("оригинал, бесплатно: github.com/Wranked1/DDNet-AI   ·   t.me/aiddnet")}${C.r}
 ${line(56)}
 `);
 
-  const { terminalSafe } = await import("./src/bot/terminalSafe.ts");
-  let web = null;
+  const flagged = new Set();
+  for (const [flag, key] of [["server", "server"], ["name", "name"], ["clan", "clan"], ["skin", "skin"], ["password", "password"], ["dummy", "dummy"], ["dummy-clan", "dummyClan"], ["dummy-skin", "dummySkin"], ["lan", "lan"], ["policy", "brain"], ["scripted", "brain"], ["planner", "brain"]]) {
+    if (flags[flag] !== undefined) flagged.add(key);
+  }
+  if (dummyFlag !== undefined && !flagOnWord(dummyFlag)) flagged.add("dummyName");
+  if (proxyOf(flags.proxy) !== "") flagged.add("proxy");
+  if (proxyOf(flags["dummy-proxy"]) !== "") flagged.add("dummyProxy");
+  const settingsNow = settingsReader(settingsFile);
+  const restartList = () => {
+    const now = settingsNow();
+    if (now === null) return [];
+    const me = bot.identityNow();
+    const running = { name: me.name, clan: me.clan, skin: me.skin, dummy: dummy !== null ? "on" : "off" };
+    if (dummy !== null) Object.assign(running, { dummyClan: dummyClanSet, dummySkin: dummySkinSet });
+    if (web !== null) running.lan = web.lanInfo().on ? "on" : "off";
+
+    return phone ? restartPending(launchView(phoneLaunch(launchedFrom)), launchView(phoneLaunch(now)), running, flagged) : restartPending(launched, launchView(now), running, flagged);
+  };
+  bot.restartNeeded = restartList;
   if (flags["no-web"] === undefined) {
     try {
       const { startWebUi } = await import("./src/bot/web.ts");
@@ -636,8 +869,9 @@ ${line(56)}
 
       const { lanWanted } = await import("./src/bot/lan.ts");
       const lan = flags.lan !== undefined ? !flagOff(flags.lan) : lanWanted(saved.lan);
-      web = await startWebUi(bot, Number(flags["web-port"] ?? 7777), currentVersion(HERE), { lan });
-      const url = `http://localhost:${web.port}`;
+      web = await startWebUi(bot, Number(flags["web-port"] ?? 7777), currentVersion(HERE), pageKey === null ? { lan } : { lan, pageKey: pageKey.key, phone });
+
+      const url = pageKey === null ? `http://localhost:${web.port}` : `http://127.0.0.1:${web.port}`;
 
       const mirror = flags["ready-line"] !== undefined;
 
@@ -657,6 +891,12 @@ ${line(56)}
         if (mirror && l.kind !== "log") console.log(terminalSafe(tagged.text));
       });
       console.log(`  ${C.bl}\u25b8${C.r} ${C.b}${url}${C.r} ${C.f}${t("окно бота")}${C.r}`);
+
+      if (pageKey !== null && process.env.DDNET_AI_LAUNCHER !== "android") {
+        if (pageKey.given) console.log(`  ${C.f}${keyLine(getLang(), "hint")}${C.r}`);
+        else if (process.stdout.isTTY === true) console.log(`  ${C.bl}\u25b8${C.r} ${C.b}${pageLink(url, pageKey.key)}${C.r} ${C.f}${keyLine(getLang(), "link")}${C.r}`);
+        else console.log(`  ${C.f}${keyLine(getLang(), "tty")}${C.r}`);
+      }
       const lanNow = web.lanInfo();
       if (lan) {
         if (lanNow.urls.length === 0) console.log(`  ${C.f}${t("С телефона: частных адресов сети не нашлось")}${C.r}`);
@@ -666,25 +906,34 @@ ${line(56)}
       }
 
       nodeModule.flushCompileCache?.();
-      if (flags["ready-line"] !== undefined) console.log(`WEBUI_READY ${web.port}`);
+      if (flags["ready-line"] !== undefined) controlLine("WEBUI_READY", String(web.port));
 
       if (flags["no-open"] === undefined) {
-        const opener = process.platform === "win32" ? ["cmd", ["/c", "start", "", url]]
-          : process.platform === "darwin" ? ["open", [url]] : ["xdg-open", [url]];
         try {
-          (await import("node:child_process")).spawn(opener[0], opener[1], { stdio: "ignore", detached: true }).unref();
+
+          const { openPage } = await import("./src/bot/openPage.ts");
+          openPage(process.platform, pageKey === null ? url : pageLink(url, pageKey.key), process.env.PATH);
         } catch {
 
         }
       }
     } catch (err) {
       console.log(t("окно в браузере не поднялось ({err})", { err: err instanceof Error ? err.message : String(err) }));
-      if (flags["ready-line"] !== undefined) console.log(`WEBUI_FAIL ${err instanceof Error ? err.message : String(err)}`);
+      if (flags["ready-line"] !== undefined) controlLine("WEBUI_FAIL", err instanceof Error ? err.message : String(err));
     }
   }
 
+  telemetry.begin({
+    brain: policyFile && policy ? "net" : bold ? "bold" : usePlanner ? "planner" : "scripted",
+    toggles: { dummy: dummy !== null, lowCpu, strong, timing: inputTiming, preinput: preInput !== false, humanlike, pathfind: pathfind !== "off", edgeSkip, keepSide, hallRopeGate, lagParity, inputClock, gores: gores !== false, lan: web !== null && web.lanInfo().on === true, announce, mapBest, duoCoop, wbSideRetry, weakWarmShift, adaptiveSearch, solveChat },
+    dummy: dummy !== null,
+    relaunched: process.env.DDNET_AI_LAUNCHER === "restart",
+  });
+
   let stopAutoUpdate = null;
-  if (flags["no-update"] === undefined) {
+  const noUpdateFile = existsSync(path.join(HERE, "no-update.txt"));
+  if (noUpdateFile) console.log(t("обновления выключены: рядом лежит no-update.txt"));
+  if (flags["no-update"] === undefined && !noUpdateFile) {
     try {
       const { startAutoUpdate } = await import("./src/bot/autoUpdate.ts");
       const updater = startAutoUpdate(
@@ -692,7 +941,10 @@ ${line(56)}
         (e) => {
           const text = t("обновление: {reply}", { reply: e.text });
 
-          if (e.kind === "applied" && e.sha && flags["ready-line"] !== undefined) console.log(`UPDATE_APPLIED ${e.sha}`);
+          if (e.kind === "applied" && e.sha && flags["ready-line"] !== undefined) controlLine("UPDATE_APPLIED", e.sha);
+
+          if (e.kind === "applied") stopWhy = "update";
+          if (e.kind === "applied" || e.kind === "failed") telemetry.noteUpdate(e.kind);
           if (web !== null) web.push({ kind: "event", text });
           console.log(text);
         },
@@ -711,16 +963,37 @@ ${line(56)}
   }
 
   let stopping = false;
+
+  let interrupted = false;
+  const onInterrupt = () => {
+    if (stopping) interrupted = true;
+  };
   const stop = async (code = 0) => {
     if (stopping) return;
     stopping = true;
+    for (const end of cleanups) end();
     await dummy?.stop().catch(() => {});
     stopAutoUpdate?.();
     web?.close();
     ui?.stop();
     console.log(`\n${t("Отключаюсь...")}`);
     await bot.stop().catch(() => {});
+
+    await telemetry.stop(stopWhy ?? (code === "relaunch" ? "restart" : typeof code === "string" ? "signal" : code === 0 ? "quit" : "error")).catch(() => {});
     console.log(bot.statsLine ? bot.statsLine() : JSON.stringify(bot.stats));
+    if (interrupted && (code === "relaunch" || code === RESTART_EXIT)) process.exit(0);
+    if (code === "relaunch") {
+
+      process.removeListener("SIGINT", stop);
+      process.removeListener("SIGINT", onInterrupt);
+      process.removeListener("SIGTERM", stop);
+      process.removeListener("uncaughtExceptionMonitor", onCrashTelemetry);
+      telemetry.attachBot(null);
+      bot.telemetryCommand = null;
+      bot.onCaughtError = null;
+      bot.onOutput(null);
+      return relaunch();
+    }
 
     process.exit(typeof code === "number" ? code : 0);
   };
@@ -748,11 +1021,47 @@ ${line(56)}
   }
   bot.onQuitRequested(() => void stop());
 
+  const restartFile = path.join(HERE, "runs", "restart-history.json");
+  const processStart = Date.now() - Math.round(process.uptime() * 1000);
+  let restarting = false;
+  bot.onRestartRequested(() => {
+    if (restarting || stopping) return t("уже перезапускаюсь");
+    const now = Date.now();
+    const verdict = restartVerdict(readRestartHistory(restartFile), now, processStart);
+    if (!verdict.ok) {
+      const s = Math.ceil(verdict.waitMs / 1000);
+      return verdict.why === "soon"
+        ? t("перезапуск не чаще раза в {gap} с: подожди {s} с", { gap: RESTART_GAP_MS / 1000, s })
+        : t("слишком много перезапусков за {min} минут: следующий через {s} с", { min: RESTART_WINDOW_MS / 60_000, s });
+    }
+    restarting = true;
+    stopWhy = "restart";
+    noteRestart(restartFile, now);
+    const waiting = restartList();
+
+    setTimeout(() => {
+      if (restartHeld(flags["ready-line"] !== undefined)) {
+        if (flags["ready-line"] !== undefined) controlLine("RESTART");
+        void stop(RESTART_EXIT);
+      } else void stop("relaunch");
+    }, 300);
+    return waiting.length > 0 ? t("перезапускаюсь, применится: {what}", { what: waiting.map((k) => t(RESTART_LABELS[k])).join(", ") }) : t("перезапускаюсь с настройками из settings.json");
+  });
+
   bot.onSwitchRequested(() => {
-    if (flags["ready-line"] !== undefined) console.log("SERVER_SWITCH");
+    stopWhy = "switch";
+    if (flags["ready-line"] !== undefined) controlLine("SERVER_SWITCH");
     void stop(75);
   });
+
+  if (process.env.DDNET_AI_LAUNCHER === "restart" && typeof process.send === "function") {
+    process.channel?.unref();
+    process.once("disconnect", () => void stop());
+  }
   process.on("SIGINT", stop);
+  process.on("SIGINT", onInterrupt);
+
+  if (process.env.DDNET_AI_LAUNCHER === "android") process.on("SIGTERM", stop);
   if (ui !== null && typeof ui.start === "function") ui.start();
 
   if (dummy !== null) {

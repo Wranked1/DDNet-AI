@@ -4,7 +4,7 @@ import { PHYSICAL_SIZE, SERVER_TICK_SPEED, TUNING } from "./tuning.ts";
 import type { TuningParams } from "./tuning.ts";
 import type { Collision } from "./collision.ts";
 import { clampVel, inRange } from "./collision.ts";
-import { CFLAG_NOHOOK } from "./tuning.ts";
+import { CFLAG_NOHOOK, CFLAG_TELEINHOOK } from "./tuning.ts";
 import type { PlayerInput } from "./types.ts";
 import { emptyInput } from "./types.ts";
 import { float32 } from "./float.ts";
@@ -27,6 +27,8 @@ export const COREEVENT_HOOK_RETRACT = 0x40;
 export interface CoreWorld {
   allCores(): Iterable<CharacterCore>;
   coreById(id: number): CharacterCore | undefined;
+
+  doorStatusOf?(id: number): Uint8Array | undefined;
 }
 
 const aimY = new Float64Array(16);
@@ -71,13 +73,35 @@ function saturatedAdd32(min: number, max: number, current: number, modifier: num
 }
 
 const F = Math.fround;
+
+const NUDGE_REACH32 = F(PHYSICAL_SIZE * F(1.45));
+const NUDGE_MIN_SPEED32 = F(0.0001);
+const NUDGE_DAMP32 = F(0.85);
 function len32(x: number, y: number): number {
   return F(Math.sqrt(F(F(x * x) + F(y * y))));
+}
+
+function hookLineDistance32(ax: number, ay: number, bx: number, by: number, px: number, py: number): number {
+  const abx = F(F(bx) - F(ax));
+  const aby = F(F(by) - F(ay));
+  const squaredMagnitude = F(F(abx * abx) + F(aby * aby));
+  if (!(squaredMagnitude > 0)) return -1;
+  const apx = F(F(px) - F(ax));
+  const apy = F(F(py) - F(ay));
+  const t = F(F(F(apx * abx) + F(apy * aby)) / squaredMagnitude);
+  const ct = t < 0 ? 0 : t > 1 ? 1 : t;
+  const cx = F(F(ax) + F(abx * ct));
+  const cy = F(F(ay) + F(aby * ct));
+  return len32(F(F(px) - cx), F(F(py) - cy));
 }
 
 function velocityRamp(value: number, start: number, range: number, curvature: number): number {
   if (value < start) return 1.0;
   return 1.0 / Math.pow(curvature, (value - start) / range);
+}
+
+export function movedVelX(vx: number, vy: number, tuning: TuningParams = TUNING): number {
+  return vx * velocityRamp(Math.hypot(vx, vy) * 50, tuning.velrampStart, tuning.velrampRange, tuning.velrampCurvature);
 }
 
 function velocityRamp32(value: number, start: number, range: number, curvature: number): number {
@@ -197,7 +221,7 @@ export class CharacterCore {
   tick(useInput: boolean, doDeferred = true): void {
     if (float32) return this.tick32(useInput, doDeferred);
 
-    this.moveRestrictions = this.collision.getMoveRestrictions(this.pos);
+    this.moveRestrictions = this.collision.getMoveRestrictions(this.pos, 18, -1, useInput && this.collision.hasDoors ? this.world.doorStatusOf?.(this.id) : undefined);
     this.triggeredEvents = 0;
 
     const grounded = this.collision.isSolidEither(this.pos.x + PHYSICAL_SIZE / 2, this.pos.x - PHYSICAL_SIZE / 2, this.pos.y + PHYSICAL_SIZE / 2 + 5);
@@ -285,7 +309,8 @@ export class CharacterCore {
       this.triggeredEvents |= COREEVENT_HOOK_RETRACT;
       this.hookState = HOOK_RETRACTED;
     } else if (this.hookState === HOOK_FLYING) {
-      const hookBase = this.pos;
+
+      const hookBase = this.newHook ? this.hookTeleBase : this.pos;
       let newPos = vadd(this.hookPos, vmul(this.hookDir, this.tuning.hookFireSpeed));
       if (vdistance(hookBase, newPos) > this.tuning.hookLength) {
         this.hookState = HOOK_RETRACT_START;
@@ -294,10 +319,13 @@ export class CharacterCore {
 
       let goingToHitGround = false;
       let goingToRetract = false;
+      let teleNr = 0;
 
-      const hit = this.collision.intersectLineHook(this.hookPos, newPos);
+      const hit = this.collision.hasHookTele ? this.collision.intersectLineTeleHook(this.hookPos, newPos) : this.collision.intersectLineHook(this.hookPos, newPos);
       if (hit.collision !== 0) {
-        if ((hit.collision & CFLAG_NOHOOK) !== 0) {
+        if ((hit.collision & CFLAG_TELEINHOOK) !== 0) {
+          teleNr = hit.teleNr ?? 0;
+        } else if ((hit.collision & CFLAG_NOHOOK) !== 0) {
           goingToRetract = true;
         } else {
           goingToHitGround = true;
@@ -331,7 +359,19 @@ export class CharacterCore {
           this.triggeredEvents |= COREEVENT_HOOK_HIT_NOHOOK;
           this.hookState = HOOK_RETRACT_START;
         }
-        this.hookPos = newPos;
+        const outs = teleNr !== 0 ? this.collision.teleOutsFor(teleNr) : null;
+        if (outs !== null && outs.length > 0) {
+
+          this.triggeredEvents = 0;
+          this.setHookedPlayer(-1);
+          this.newHook = true;
+          const td = vnormalize({ x: this.input.targetX, y: this.input.targetY });
+          this.hookPos = vadd(outs[0], vmul(vmul(td, PHYSICAL_SIZE), 1.5));
+          this.hookDir = td;
+          this.hookTeleBase = { x: this.hookPos.x, y: this.hookPos.y };
+        } else {
+          this.hookPos = newPos;
+        }
       }
     }
 
@@ -382,7 +422,7 @@ export class CharacterCore {
 
   private tick32(useInput: boolean, doDeferred: boolean): void {
 
-    this.moveRestrictions = this.collision.getMoveRestrictions(this.pos);
+    this.moveRestrictions = this.collision.getMoveRestrictions(this.pos, 18, -1, useInput && this.collision.hasDoors ? this.world.doorStatusOf?.(this.id) : undefined);
     this.triggeredEvents = 0;
 
     const grounded = this.collision.isSolidEither(this.pos.x + PHYSICAL_SIZE / 2, this.pos.x - PHYSICAL_SIZE / 2, this.pos.y + PHYSICAL_SIZE / 2 + 5);
@@ -474,7 +514,8 @@ export class CharacterCore {
       this.triggeredEvents |= COREEVENT_HOOK_RETRACT;
       this.hookState = HOOK_RETRACTED;
     } else if (this.hookState === HOOK_FLYING) {
-      const hookBase = this.pos;
+
+      const hookBase = this.newHook ? this.hookTeleBase : this.pos;
       const fireSpeed = F(this.tuning.hookFireSpeed);
       const hookLength = F(this.tuning.hookLength);
       let newPos = { x: F(F(this.hookPos.x) + F(F(this.hookDir.x) * fireSpeed)), y: F(F(this.hookPos.y) + F(F(this.hookDir.y) * fireSpeed)) };
@@ -490,10 +531,13 @@ export class CharacterCore {
 
       let goingToHitGround = false;
       let goingToRetract = false;
+      let teleNr = 0;
 
-      const hit = this.collision.intersectLineHook(this.hookPos, newPos);
+      const hit = this.collision.hasHookTele ? this.collision.intersectLineTeleHook(this.hookPos, newPos) : this.collision.intersectLineHook(this.hookPos, newPos);
       if (hit.collision !== 0) {
-        if ((hit.collision & CFLAG_NOHOOK) !== 0) {
+        if ((hit.collision & CFLAG_TELEINHOOK) !== 0) {
+          teleNr = hit.teleNr ?? 0;
+        } else if ((hit.collision & CFLAG_NOHOOK) !== 0) {
           goingToRetract = true;
         } else {
           goingToHitGround = true;
@@ -506,9 +550,9 @@ export class CharacterCore {
         for (const other of this.world.allCores()) {
           if (other === this || other.solo || this.solo) continue;
 
-          const closest = closestPointOnLineOrNull(this.hookPos, newPos, other.pos);
-          if (closest !== null && vdistance(other.pos, closest) < PHYSICAL_SIZE + 2.0) {
-            const d = vdistance(this.hookPos, other.pos);
+          const lineDistance = hookLineDistance32(this.hookPos.x, this.hookPos.y, newPos.x, newPos.y, other.pos.x, other.pos.y);
+          if (lineDistance >= 0 && lineDistance < PHYSICAL_SIZE + 2.0) {
+            const d = len32(F(F(this.hookPos.x) - F(other.pos.x)), F(F(this.hookPos.y) - F(other.pos.y)));
             if (this.hookedPlayer === -1 || d < bestDistance) {
               this.triggeredEvents |= COREEVENT_HOOK_ATTACH_PLAYER;
               this.hookState = HOOK_GRABBED;
@@ -527,7 +571,22 @@ export class CharacterCore {
           this.triggeredEvents |= COREEVENT_HOOK_HIT_NOHOOK;
           this.hookState = HOOK_RETRACT_START;
         }
-        this.hookPos = newPos;
+        const outs = teleNr !== 0 ? this.collision.teleOutsFor(teleNr) : null;
+        if (outs !== null && outs.length > 0) {
+
+          this.triggeredEvents = 0;
+          this.setHookedPlayer(-1);
+          this.newHook = true;
+          const tl = len32(this.input.targetX, this.input.targetY);
+          const tinv = tl === 0 ? 0 : F(1.0 / tl);
+          const td = { x: F(this.input.targetX * tinv), y: F(this.input.targetY * tinv) };
+          const out = outs[0];
+          this.hookPos = { x: F(F(out.x) + F(F(td.x * PHYSICAL_SIZE) * 1.5)), y: F(F(out.y) + F(F(td.y * PHYSICAL_SIZE) * 1.5)) };
+          this.hookDir = td;
+          this.hookTeleBase = { x: this.hookPos.x, y: this.hookPos.y };
+        } else {
+          this.hookPos = newPos;
+        }
       }
     }
 
@@ -583,6 +642,7 @@ export class CharacterCore {
   }
 
   tickDeferred(): void {
+    if (float32) return this.tickDeferred32();
     for (const other of this.world.allCores()) {
       if (other === this) continue;
       if (this.solo || other.solo) continue;
@@ -630,6 +690,71 @@ export class CharacterCore {
     }
   }
 
+  private tickDeferred32(): void {
+    for (const other of this.world.allCores()) {
+      if (other === this) continue;
+      if (this.solo || other.solo) continue;
+
+      const dx = F(F(this.pos.x) - F(other.pos.x));
+      const dy = F(F(this.pos.y) - F(other.pos.y));
+      const distance = len32(dx, dy);
+      if (distance > 0) {
+
+        const canCollide = !this.collisionDisabled && !other.collisionDisabled && this.tuning.playerCollision;
+        if (canCollide && distance < PHYSICAL_SIZE * 1.25) {
+          const inv = F(1.0 / distance);
+          const dirX = F(dx * inv);
+          const dirY = F(dy * inv);
+          const a = F(NUDGE_REACH32 - distance);
+          let vx = F(this.vel.x);
+          let vy = F(this.vel.y);
+          let velocity075 = F(0.5 * 0.75);
+          const vl = len32(vx, vy);
+          if (vl > NUDGE_MIN_SPEED32) {
+            const vinv = F(1.0 / vl);
+            const dot = F(F(F(vx * vinv) * dirX) + F(F(vy * vinv) * dirY));
+            const velocity = F(1 - F(F(dot + 1) / 2));
+            velocity075 = F(velocity * 0.75);
+          }
+          vx = F(vx + F(F(dirX * a) * velocity075));
+          vy = F(vy + F(F(dirY * a) * velocity075));
+          this.vel = { x: F(vx * NUDGE_DAMP32), y: F(vy * NUDGE_DAMP32) };
+        }
+
+        if (!this.hookHitDisabled && this.hookedPlayer === other.id && this.tuning.playerHooking) {
+          if (distance > PHYSICAL_SIZE * 1.5) {
+            const inv = F(1.0 / distance);
+            const dirX = F(dx * inv);
+            const dirY = F(dy * inv);
+            const hookAccel = F(F(this.tuning.hookDragAccel) * F(distance / F(this.tuning.hookLength)));
+            const dragSpeed = F(this.tuning.hookDragSpeed);
+
+            other.vel = clampVel(other.moveRestrictions, {
+              x: saturatedAdd32(-dragSpeed, dragSpeed, F(other.vel.x), F(F(hookAccel * dirX) * 1.5)),
+              y: saturatedAdd32(-dragSpeed, dragSpeed, F(other.vel.y), F(F(hookAccel * dirY) * 1.5)),
+            });
+            this.vel = clampVel(this.moveRestrictions, {
+              x: saturatedAdd32(-dragSpeed, dragSpeed, F(this.vel.x), F(F(-hookAccel * dirX) * 0.25)),
+              y: saturatedAdd32(-dragSpeed, dragSpeed, F(this.vel.y), F(F(-hookAccel * dirY) * 0.25)),
+            });
+          }
+        }
+      }
+    }
+
+    if (this.hookState !== HOOK_FLYING) {
+      this.newHook = false;
+    }
+
+    const vx = F(this.vel.x);
+    const vy = F(this.vel.y);
+    const vl = len32(vx, vy);
+    if (vl > 6000) {
+      const vinv = F(1.0 / vl);
+      this.vel = { x: F(F(vx * vinv) * 6000), y: F(F(vy * vinv) * 6000) };
+    }
+  }
+
   move(): void {
     if (float32) return this.move32();
     const rampValue = velocityRamp(vlength(this.vel) * 50, this.tuning.velrampStart, this.tuning.velrampRange, this.tuning.velrampCurvature);
@@ -645,7 +770,11 @@ export class CharacterCore {
     const oldVelX = this.vel.x;
     MOVE_ELASTICITY.x = this.tuning.groundElasticityX;
     MOVE_ELASTICITY.y = this.tuning.groundElasticityY;
-    this.collision.moveBox(newPos, newVel, MOVE_SIZE, MOVE_ELASTICITY);
+
+    if (this.collision.moveBox(newPos, newVel, MOVE_SIZE, MOVE_ELASTICITY)) {
+      this.jumped &= ~2;
+      this.jumpedTotal = 0;
+    }
     this.vel.x = newVel.x;
     this.vel.y = newVel.y;
 
@@ -736,7 +865,11 @@ export class CharacterCore {
     const oldVelX = this.vel.x;
     MOVE_ELASTICITY.x = this.tuning.groundElasticityX;
     MOVE_ELASTICITY.y = this.tuning.groundElasticityY;
-    this.collision.moveBox(newPos, newVel, MOVE_SIZE, MOVE_ELASTICITY);
+
+    if (this.collision.moveBox(newPos, newVel, MOVE_SIZE, MOVE_ELASTICITY)) {
+      this.jumped &= ~2;
+      this.jumpedTotal = 0;
+    }
     this.vel.x = newVel.x;
     this.vel.y = newVel.y;
 
@@ -752,12 +885,13 @@ export class CharacterCore {
 
     if (this.tuning.playerCollision && !this.collisionDisabled && !this.solo) {
 
-      const dist = vdistance(this.pos, newPos);
-      if (dist > 0) {
-        const end = Math.trunc(dist + 1);
-
-        const fromX = this.pos.x;
-        const fromY = this.pos.y;
+      const fromX = f(this.pos.x);
+      const fromY = f(this.pos.y);
+      const spanX = f(f(newPos.x) - fromX);
+      const spanY = f(f(newPos.y) - fromY);
+      const distance = len32(spanX, spanY);
+      if (distance > 0) {
+        const end = Math.trunc(f(distance + 1));
         let lastX = fromX;
         let lastY = fromY;
 
@@ -780,20 +914,18 @@ export class CharacterCore {
           }
         }
         for (let i = 0; someoneNear && i < end; i++) {
-          const a = i / dist;
-          const px = fromX + (newPos.x - fromX) * a;
-          const py = fromY + (newPos.y - fromY) * a;
+          const a = f(i / distance);
+          const px = f(fromX + f(spanX * a));
+          const py = f(fromY + f(spanY * a));
           for (const other of cores) {
             if (other === this) continue;
             if (this.solo || other.solo || other.collisionDisabled) continue;
-            const dx = px - other.pos.x;
-            const dy = py - other.pos.y;
-            const d = Math.sqrt(dx * dx + dy * dy);
+            const d = len32(f(px - f(other.pos.x)), f(py - f(other.pos.y)));
             if (d < PHYSICAL_SIZE) {
               if (a > 0.0) {
                 this.pos.x = lastX;
                 this.pos.y = lastY;
-              } else if (vdistance(newPos, other.pos) > d) {
+              } else if (len32(f(f(newPos.x) - f(other.pos.x)), f(f(newPos.y) - f(other.pos.y))) > d) {
                 this.pos.x = newPos.x;
                 this.pos.y = newPos.y;
               }

@@ -1,5 +1,5 @@
 import type { Collision } from "../core/collision.ts";
-import { FLAT_STRIDE, FLAT_VEL_X, SimWorld } from "../core/world.ts";
+import { FLAT_VEL_X, SimWorld } from "../core/world.ts";
 import { emptyInput } from "../core/types.ts";
 import type { PlayerInput } from "../core/types.ts";
 import { Navigator, tileGoal } from "../bot/navigate.ts";
@@ -34,7 +34,8 @@ export function walk(col: Collision, name: string, crossings: readonly Crossing[
     w.addTee(0, { x: centre(spawn.tx), y: centre(spawn.ty) });
   };
   put();
-  const buf = new Float64Array(FLAT_STRIDE);
+  const S = w.flatStride;
+  const buf = new Float64Array(S);
   const queue: { at: number; input: PlayerInput }[] = [];
   let held = emptyInput();
   let last = -1;
@@ -63,14 +64,14 @@ export function walk(col: Collision, name: string, crossings: readonly Crossing[
     while (queue.length > 0 && queue[0].at <= t) held = (queue.shift() as { input: PlayerInput }).input;
     w.setInput(0, held);
     if (rec !== undefined) {
-      w.saveFlat(0, buf, 0);
-      for (let q = 0; q < FLAT_STRIDE; q++) rec.states.push(buf[q]);
+      w.saveFlat(0, buf, 0, S);
+      for (let q = 0; q < S; q++) rec.states.push(buf[q]);
       rec.inputs.push({ ...held });
     }
     if (kick > 0 && rnd() < kick) {
-      w.saveFlat(0, buf, 0);
+      w.saveFlat(0, buf, 0, S);
       buf[FLAT_VEL_X] += (rnd() * 4 - 2);
-      w.loadFlat(0, buf, 0);
+      w.loadFlat(0, buf, 0, S);
     }
     w.step();
     const me = w.getTee(0)!;

@@ -1,22 +1,28 @@
 import { float32 } from "../core/float.ts";
 import type { Collision } from "../core/collision.ts";
+import { freezeTicksOf } from "../core/collision.ts";
+import { HOOK_FLYING, HOOK_GRABBED } from "../core/characterCore.ts";
 import type { CharacterCore } from "../core/characterCore.ts";
 import { PHYSICAL_SIZE } from "../core/tuning.ts";
 import type { PlayerInput, TeeState } from "../core/types.ts";
-import { emptyInput } from "../core/types.ts";
-import { FLAT_FREEZE_LEFT, FLAT_HOOK_STATE, FLAT_HOOK_X, FLAT_HOOK_Y, FLAT_LEFT_WALL, FLAT_POS_X, FLAT_POS_Y, FLAT_STRIDE, FLAT_VEL_X, FLAT_VEL_Y, SimWorld } from "../core/world.ts";
+import { emptyInput, simFlagsOf, wireAngleRad } from "../core/types.ts";
+import { FLAT_FREEZE_LEFT, FLAT_WEAPON, FLAT_HOOK_STATE, FLAT_HOOK_X, FLAT_HOOK_Y, FLAT_LEFT_WALL, FLAT_POS_X, FLAT_POS_Y, FLAT_TELE_CHECKPOINT, FLAT_VEL_X, FLAT_VEL_Y, SimWorld, flatStrideOf } from "../core/world.ts";
+import type { ShotsState } from "../core/world.ts";
 import { KILL_COOLDOWN_TICKS } from "../bot/killFallback.ts";
+import { RACE_FREEZE_OK_TICKS, freezeOkFor } from "./goresJudge.ts";
 import { DEFAULT_SEARCH, MACRO_ROOT, PathSearcher, PathWalker, REJOIN_PX_MAX, fieldOfGen, grabPoints, trackDist } from "./pathfind.ts";
 import type { PathGoal, PathSearchOpts, Route } from "./pathfind.ts";
-import { DROP_GAP_TICKS, JUMP_PX, RESUME_GAP_TICKS, RaceClock, raceLines } from "./race.ts";
+import { DROP_GAP_TICKS, FROZEN_KILL_MARGIN_TICKS, JUMP_PX, RESUME_GAP_TICKS, RaceClock, TILE_START, raceLines, raceTileAt } from "./race.ts";
 import type { RacePhase, RaceStep } from "./race.ts";
+import { LOBBY_EXIT_REACH_TILES } from "./goresCourse.ts";
 import type { Section } from "./goresCourse.ts";
+import { countFire } from "./duoReplay.ts";
 import { joined, stitch } from "./goresMap.ts";
 import type { CourseSource, MapSolution, Stitched } from "./goresMap.ts";
 import { spawnTiles } from "./route.ts";
 
 const TILE = 32;
-const S = FLAT_STRIDE;
+
 const HALF = PHYSICAL_SIZE / 2;
 
 const AIM_SLACK_PX = 2;
@@ -52,7 +58,9 @@ const MIN_LIVE_AHEAD_TICKS = 8;
 const MAX_LIVE_AHEAD_TICKS = 64;
 const SETTLE_MAX_TICKS = 100;
 
-const EXACT_REACH_PX = 480;
+export const END_HOLD_TICKS = 10;
+
+const EXACT_REACH_PX = LOBBY_EXIT_REACH_TILES * 32;
 
 const FAR_FROM_START_PX = 12 * 32;
 const EXACT_MAX_DECISIONS = 120;
@@ -64,6 +72,12 @@ const MAX_START_TRIES = 3;
 const GIVE_UP_RETRY_TICKS = 1500;
 const GIVE_UP_RETRY_MAX_TICKS = 30_000;
 
+const CUT_MIN_TICKS = 25;
+
+const MAX_LINE_FAILS = 2;
+
+const LINE_NEAR_TILES = 3;
+
 const EXACT_MAX_RUN = 40;
 const EXACT_RUNS_TRIED = 6;
 const EXACT_FINE_PX = 64;
@@ -73,6 +87,12 @@ const EXACT_FINE_SHARE = 0.5;
 const REST_SPEED = 1 / 256;
 
 const restSpeed = (vx: number, want: number | null): boolean => (want === null ? Math.abs(vx) <= REST_SPEED : vx === want);
+
+const PARTNER_SIM_ID = 1;
+
+const NO_SIM_TEE = 64;
+
+const simIdOf = (id: number, mate: number, simId: number): number => (id === -1 ? -1 : id === mate ? simId : NO_SIM_TEE);
 
 const SHADOW_TICKS = 128;
 
@@ -120,8 +140,26 @@ export type GoresDriverOpts = {
 
   killCooldownTicks: number;
 
+  freshLife: boolean;
+  endHold: boolean;
+
+  loopPrefix: boolean;
+
+  cutOnGiveUp: boolean;
+
+  lineWait: boolean;
+
+  ownFreeze: boolean;
+
+  startSeen: boolean;
+
+  killAgain: boolean;
+
   now?: () => number;
 };
+
+export const RACE_FROZEN_KILL_MARGIN_TICKS = 40;
+export const RACE_FROZEN_KILL_TICKS = RACE_FREEZE_OK_TICKS + RACE_FROZEN_KILL_MARGIN_TICKS;
 
 export const GORES_DRIVER_DEFAULTS: GoresDriverOpts = {
   tolOn: 8,
@@ -150,6 +188,30 @@ export const GORES_DRIVER_DEFAULTS: GoresDriverOpts = {
   maxSectionFails: 3,
   repeatAfterTicks: 150,
   killCooldownTicks: KILL_COOLDOWN_TICKS,
+  freshLife: false,
+  endHold: false,
+  loopPrefix: false,
+  cutOnGiveUp: false,
+  lineWait: false,
+  ownFreeze: false,
+  startSeen: false,
+  killAgain: false,
+};
+
+export const SOLO_KILL_COOLDOWN_TICKS = 75;
+
+export const KILL_AGAIN_MAX = 8;
+
+export const SOLO_RACE_DRIVER_OPTS: Partial<GoresDriverOpts> = {
+  freshLife: true,
+  endHold: true,
+  loopPrefix: true,
+  cutOnGiveUp: true,
+  lineWait: true,
+  ownFreeze: true,
+  startSeen: true,
+  killAgain: true,
+  killCooldownTicks: SOLO_KILL_COOLDOWN_TICKS,
 };
 
 export type GoresStats = {
@@ -192,13 +254,34 @@ type Job = {
 };
 type Bearing = "on" | "drift" | "off";
 
-function routeOf(inputs: PlayerInput[], states: Float64Array): Route {
-  return { ticks: inputs.length, codes: [], edgeTicks: [], inputs, states, expanded: 0, nodes: 0, ms: 0, simTicks: 0, freezes: 0 };
+function routeOf(inputs: PlayerInput[], states: Float64Array, stride: number): Route {
+  return { ticks: inputs.length, codes: [], edgeTicks: [], inputs, states, stride, expanded: 0, nodes: 0, ms: 0, simTicks: 0, freezes: 0 };
 }
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-function tapeProblem(sol: MapSolution | null, tape: Stitched): string | null {
+const tapeHasFire = (tape: Stitched): boolean => tape.inputs.some((i) => i.fire !== 0 || i.wantedWeapon !== 0);
+
+function meetMask(col: Collision, tape: Stitched, S: number): Uint8Array {
+  const n = tape.inputs.length;
+  const mask = new Uint8Array(n + 1);
+  const w = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true });
+  w.addTee(0, { x: 0, y: 0 });
+  w.loadFlat(0, tape.states, 0, S);
+  w.clearEntities();
+  w.clearInputEdges(0);
+  for (let t = 0; t < n; t++) {
+    w.setInput(0, tape.inputs[t]);
+    w.step();
+
+    if ((tape.inputs[t].fire & 1) !== 0 || w.liveShotCount() > 0) mask[t + 1] = 1;
+  }
+  return mask;
+}
+
+const FIRE_RELEASE_STEP = 3;
+
+function tapeProblem(sol: MapSolution | null, tape: Stitched, S: number): string | null {
   const n = tape.inputs.length;
   if (n < 1) return "the tape is empty";
   if (tape.states.length % S !== 0 || tape.states.length / S !== n + 1) return "the tape's states are not one more than its inputs";
@@ -219,7 +302,7 @@ function tapeProblem(sol: MapSolution | null, tape: Stitched): string | null {
   return null;
 }
 
-function playableEnd(sol: MapSolution | null, tape: Stitched): number {
+function playableEnd(sol: MapSolution | null, tape: Stitched, S: number): number {
   const n = tape.states.length / S;
   if (sol !== null) {
     for (let i = 1; i < sol.sections.length && i <= tape.gateAt.length; i++) {
@@ -240,14 +323,24 @@ export class GoresDriver {
   private readonly now: () => number;
   private readonly roll: SimWorld;
   private readonly predSim: SimWorld;
-  private readonly pred = new Float64Array(S);
 
-  private readonly base = new Float64Array(S);
+  private readonly S: number;
+  private readonly pred: Float64Array;
+
+  private readonly base: Float64Array;
   private baseTick = -1;
-  private readonly shadow = new Float64Array(SHADOW_TICKS * S);
+  private readonly shadow: Float64Array;
   private shadowFrom = -1;
   private shadowCount = 0;
   private readonly aimBuf = emptyInput();
+
+  private partnerTee: TeeState | null = null;
+  private partnerInput = emptyInput();
+  private rollPartner: SimWorld | null = null;
+  private readonly partnerBase: Float64Array;
+  private readonly partnerPred: Float64Array;
+
+  private switchSeed: ((sim: SimWorld) => void) | null = null;
   private readonly idle = emptyInput();
   private readonly storedPlay: Play = { head: null, headTicks: 0, storedFrom: 0 };
   private sol: MapSolution | null = null;
@@ -270,6 +363,8 @@ export class GoresDriver {
 
   private settleSince = -1;
 
+  private armSince = -1;
+
   private exact: { inputs: PlayerInput[]; states: Float64Array; next: number } | null = null;
   private startTries = 0;
 
@@ -291,15 +386,51 @@ export class GoresDriver {
   private gaveUpValue = false;
   private lastKill = -1_000_000;
   private killAsked = -1;
+
+  private killRepeats = 0;
+
+  private killAgainSpent = false;
+
+  private changedUnder = false;
+
+  private prefixAsks = 0;
+  private lifeFailed = false;
+
+  private lifeGaveUp = false;
   private finishedAt = -1;
+
+  private restartAsked = false;
+
+  private freshChecked = false;
+
+  startedBefore: (() => boolean) | null = null;
+
+  private endSince = -1;
+
+  private measured = -1;
   private lastStep = -1;
 
   private onTape = false;
+
+  private tapeLive = false;
 
   private exactOn = false;
 
   private gaveUpAt = -1;
   private giveUpWait = GIVE_UP_RETRY_TICKS;
+
+  private cutSection = -1;
+  private cutAt = -1;
+
+  private lineJob: Generator<void, void, void> | null = null;
+  private lineWalker: PathWalker | null = null;
+  private lineFails = 0;
+  private atLine = false;
+
+  private lineWalked = false;
+
+  private lineLife = false;
+  private lineTileCache: { tx: number; ty: number } | null | undefined = undefined;
   private wasAlive = false;
   private lived = false;
 
@@ -318,16 +449,39 @@ export class GoresDriver {
 
   private sent: { tick: number; input: PlayerInput }[] = [];
   private lastInput: PlayerInput = emptyInput();
+
+  private tapeFire = false;
+
+  private tapeMask: Uint8Array | null = null;
+  private predWeapon = -1;
+  private fireNoted = false;
+
+  private fireCount = 0;
+  private firePrev = 0;
+  private inputBefore: PlayerInput | null = null;
+  private rollEdge = 0;
+  private rollWish = 0;
+
+  private predShots: ShotsState | null = null;
+  private baseShots: ShotsState | null = null;
+  private shadowShots: (ShotsState | null)[] = [];
   private readonly notes: string[] = [];
 
   constructor(col: Collision, source: CourseSource, opts: Partial<GoresDriverOpts> = {}) {
 
     if (!float32) throw new Error("the gores driver needs the float physics: setFloat32(true) (core/float.ts)");
     this.col = col;
+    this.S = flatStrideOf(col);
+    this.pred = new Float64Array(this.S);
+    this.partnerBase = new Float64Array(this.S);
+    this.partnerPred = new Float64Array(this.S);
+    this.base = new Float64Array(this.S);
+    this.shadow = new Float64Array(SHADOW_TICKS * this.S);
     this.spawns = spawnTiles(col);
     this.startFailsMax = Math.min(MAX_START_FAILS_CAP, Math.max(MAX_START_FAILS_MIN, START_FAILS_PER_SPAWN * this.spawns.length));
     this.source = source;
-    this.o = { ...GORES_DRIVER_DEFAULTS, ...opts };
+
+    this.o = { ...GORES_DRIVER_DEFAULTS, frozenKillTicks: source.kind === "race" ? freezeOkFor("race", 1, col) + RACE_FROZEN_KILL_MARGIN_TICKS : freezeTicksOf(col) + FROZEN_KILL_MARGIN_TICKS, ...opts };
 
     this.o.rejoinPx = Number.isFinite(this.o.rejoinPx) ? Math.max(0, Math.min(REJOIN_PX_MAX, this.o.rejoinPx)) : GORES_DRIVER_DEFAULTS.rejoinPx;
     this.o.rejoinSpeed = Number.isFinite(this.o.rejoinSpeed) ? Math.max(0, this.o.rejoinSpeed) : GORES_DRIVER_DEFAULTS.rejoinSpeed;
@@ -345,12 +499,28 @@ export class GoresDriver {
     return this.clock.state === "started" || this.startLines === 0 ? "finish" : "start";
   }
 
+  killHold: ((tick: number) => boolean) | null = null;
+
+  get firesTape(): boolean {
+    return this.tapeFire;
+  }
+
   get solution(): MapSolution | null {
     return this.sol;
   }
 
   get playable(): boolean {
     return this.tape !== null;
+  }
+
+  noteServerTime(ticks: number): { bot: number; server: number } | null {
+    const bot = this.measured;
+    if (bot < 0 || Math.abs(ticks - bot) > 500) return null;
+    this.measured = -1;
+    this.clock.time = ticks;
+    this.stats.lastTicks = ticks;
+    if (this.stats.bestTicks === bot || ticks < this.stats.bestTicks) this.stats.bestTicks = ticks;
+    return { bot, server: ticks };
   }
 
   get running(): boolean {
@@ -360,6 +530,14 @@ export class GoresDriver {
   get startPos(): { x: number; y: number } | null {
     const tape = this.tape;
     return tape === null ? null : { x: tape.states[FLAT_POS_X], y: tape.states[FLAT_POS_Y] };
+  }
+
+  get killCooldown(): number {
+    return this.o.killCooldownTicks;
+  }
+
+  get cutBefore(): number {
+    return this.cutSection;
   }
 
   get gaveUp(): boolean {
@@ -382,19 +560,29 @@ export class GoresDriver {
   doing(self: TeeState | null): string {
     const at = self === null ? "" : ` at (${Math.trunc(self.pos.x / TILE)},${Math.trunc(self.pos.y / TILE)})`;
     if (this.phase === "done") return `finished in ${(this.clock.time / 50).toFixed(2)} s`;
+    if (this.killRepeats > 0) return `gores${at}: its /kill did not end the life (the server's kill delay), asking again (${this.killRepeats} times)`;
     const sol = this.sol;
+
+    const line = (): string =>
+      this.atLine ? "waiting at the start line" : this.lineWalker !== null || this.lineJob !== null ? "walking to the start line" : this.lineTileCache === null ? "waiting where it is (no ground to wait on before the start line)" : this.lineFails >= MAX_LINE_FAILS ? "waiting where it is (the walk to the start line failed)" : this.lineWalked ? "waiting where the walk to the start line ended" : "standing";
+    if (this.o.lineWait && (sol === null || (this.tape === null && sol.solvedPrefix === 0))) return `gores${at}: searching for the route, none of it found yet: ${line()}`;
     if (sol === null) return "gores: the map is being solved, standing";
     const solved = `solved ${sol.solvedPrefix} of ${sol.total} sections`;
-    if (this.tape === null) return `gores: ${solved}, but the solution could not be played, standing`;
-    if (this.gaveUpValue) return this.startFailRun >= this.startFailsMax ? `gores${at}: giving up after ${this.startFailRun} lives that did not reach the route's start, standing` : `gores${at}: giving up after the same section failed ${this.sectionFailRun} runs in a row, standing`;
-    const stop = this.clipped ? ", the route is cut where two sections do not join" : "";
+    if (this.tape === null) return `gores${this.o.lineWait ? at : ""}: ${solved}, but the solution could not be played, ${this.o.lineWait ? line() : "standing"}`;
+    if (this.gaveUpValue) return `${this.startFailRun >= this.startFailsMax ? `gores${at}: giving up after ${this.startFailRun} lives that did not reach the route's start` : `gores${at}: giving up after the same section failed ${this.sectionFailRun} runs in a row`}, ${this.o.lineWait ? line() : "standing"}`;
+    const stop = this.clipped ? this.cutNote() : "";
     if (this.waiting) return `gores: ${solved}${stop}, waiting`;
-    if (this.atPrefixEnd) return `gores${at}: at the end of the playable route (${solved}${stop}), asking for a restart`;
+    if (this.tapeFire && this.partnerTee !== null) return `gores${at}: the route fires a weapon and the other bot is on the server, standing`;
+    if (this.atPrefixEnd) return `gores${at}: ${this.changedUnder ? "the route changed under the tee" : "at the end of the playable route"} (${solved}${stop}), asking for a restart`;
     if (this.walker !== null || !this.aligned) return `gores${at}: walking to the route's start`;
     const where = `section ${this.sectionOfStored(this.lastStored) + 1} of ${sol.total}`;
     const tail = sol.complete && !this.clipped ? "" : ` (${solved}${stop})`;
     if (this.job !== null) return `gores${at}: ${where}, rejoining the route${tail}`;
     return `gores${at}: ${where}, tick ${this.lastStored} of ${this.tapeEnd}${tail}`;
+  }
+
+  private cutNote(): string {
+    return this.cutSection >= 0 ? `, it is cut before section ${this.cutSection + 1}, which failed ${this.o.maxSectionFails} runs in a row` : ", it is cut where two sections do not join";
   }
 
   respawned(): void {
@@ -403,10 +591,21 @@ export class GoresDriver {
     this.played = false;
     this.clock.reset();
     this.finishedAt = -1;
+    this.restartAsked = false;
+    this.lineLife = false;
     this.dropRun();
-    if (atEnd) this.waiting = true;
+
+    if (atEnd && !this.o.loopPrefix) this.waiting = true;
     this.lastPos = null;
     this.resetKillTimers(-1);
+    this.killAgainSpent = false;
+    this.lifeFailed = false;
+
+    if (this.lifeGaveUp) {
+      this.lifeGaveUp = false;
+      this.gaveUpValue = false;
+      this.gaveUpAt = -1;
+    }
   }
 
   resume(tick: number): void {
@@ -418,17 +617,37 @@ export class GoresDriver {
     this.shadowFrom = -1;
     this.baseTick = -1;
     this.lastPos = null;
+
+    if (this.tapeFire && this.firePrev === 1) {
+      this.firePrev = 0;
+      this.fireCount = (this.fireCount + 1) & 63;
+    }
+  }
+
+  restart(): boolean {
+    if (!this.aligned || this.tape === null) return false;
+    this.restartAsked = true;
+    return true;
   }
 
   private dropRun(): void {
+    this.changedUnder = false;
+    this.prefixAsks = 0;
     this.tapeAt = -1;
+    this.endSince = -1;
     this.play = this.storedPlay;
     this.aligned = false;
     this.walker = null;
     this.approachJob = null;
+    this.lineWalker = null;
+    this.lineJob = null;
+    this.lineFails = 0;
+    this.atLine = false;
+    this.lineWalked = false;
     this.approachSince = -1;
     this.approachFails = 0;
     this.settleSince = -1;
+    this.armSince = -1;
     this.exact = null;
     this.startTries = 0;
     this.startLoose = false;
@@ -442,6 +661,14 @@ export class GoresDriver {
     this.prefixKillAt = -1;
     this.sent = [];
     this.lastInput = emptyInput();
+    this.fireCount = 0;
+    this.firePrev = 0;
+    this.inputBefore = null;
+    this.rollEdge = 0;
+    this.rollWish = 0;
+    this.predShots = null;
+    this.baseShots = null;
+    this.shadowShots = [];
     this.shadowFrom = -1;
     this.baseTick = -1;
   }
@@ -453,6 +680,7 @@ export class GoresDriver {
     this.progressBest = -1e9;
     this.progressTick = tick;
     this.killAsked = -1;
+    this.killRepeats = 0;
   }
 
   private forgetFailures(): void {
@@ -484,6 +712,8 @@ export class GoresDriver {
     this.gaveUpValue = false;
     this.gaveUpAt = -1;
     this.giveUpWait = GIVE_UP_RETRY_TICKS;
+    this.cutSection = -1;
+    this.cutAt = -1;
     this.forgetFailures();
     this.sol = sol;
     this.tape = null;
@@ -495,26 +725,34 @@ export class GoresDriver {
   }
 
   private installTape(sol: MapSolution, tape: Stitched): void {
-    const bad = tapeProblem(sol, tape);
+    const bad = tapeProblem(sol, tape, this.S);
     if (bad !== null) {
       this.note(`the solution is not played: ${bad}`);
       this.tape = null;
       this.storedGrabs = null;
       return;
     }
-    const end = playableEnd(sol, tape);
+    const end = playableEnd(sol, tape, this.S);
     if (end < 1) {
       this.note("the solution is not played: its first section has no ticks before a seam that does not join");
       this.tape = null;
       this.storedGrabs = null;
       return;
     }
+    if (tapeHasFire(tape) && !(this.source.kind === "race" && this.source.weapons === true)) {
+      this.note("the solution is not played: it fires a weapon, and this map's course has none to fire (a race map with a grenade or a jetpack near its way)");
+      this.tape = null;
+      this.storedGrabs = null;
+      return;
+    }
     this.sol = sol;
     this.tape = tape;
+    this.tapeFire = tapeHasFire(tape);
+    this.tapeMask = this.tapeFire ? meetMask(this.col, tape, this.S) : null;
     this.tapeEnd = end;
-    this.clipped = end < tape.states.length / S - 1;
+    this.clipped = end < tape.states.length / this.S - 1;
     this.tapeRests = this.restsAt(tape.states);
-    this.storedGrabs = this.o.aimThrows ? grabPoints(routeOf(tape.inputs, tape.states)) : null;
+    this.storedGrabs = this.o.aimThrows ? grabPoints(routeOf(tape.inputs, tape.states, this.S)) : null;
   }
 
   extend(sol: MapSolution): void {
@@ -533,9 +771,13 @@ export class GoresDriver {
   }
 
   private extendWith(sol: MapSolution, tape: Stitched): void {
-    const bad = tapeProblem(sol, tape);
-    if (bad !== null || playableEnd(sol, tape) < 1) {
+    const bad = tapeProblem(sol, tape, this.S);
+    if (bad !== null || playableEnd(sol, tape, this.S) < 1) {
       this.note(`the longer solution is not played, keeping the old one: ${bad ?? "its first section has no ticks before a seam that does not join"}`);
+      return;
+    }
+    if (tapeHasFire(tape) && !(this.source.kind === "race" && this.source.weapons === true)) {
+      this.note("the longer solution is not played, keeping the old one: it fires a weapon, and this map's course has none to fire");
       return;
     }
     const old = this.tape;
@@ -543,28 +785,45 @@ export class GoresDriver {
       this.setTape(sol, tape);
       return;
     }
-    const oldN = old.states.length / S;
-    const newN = tape.states.length / S;
+    const oldN = old.states.length / this.S;
+    const newN = tape.states.length / this.S;
     const oldEnd = this.tapeEnd;
 
     let same = 0;
     const lim = Math.min(oldN, newN);
-    while (same < lim && sameState(old.states, tape.states, same)) same++;
+    while (same < lim && sameState(old.states, tape.states, same, this.S)) same++;
     const changed = same < oldN;
     const failedStart = this.lastFailedSection < 0 ? -1 : this.lastFailedSection === 0 ? 0 : (old.gateAt[this.lastFailedSection - 1] ?? 0);
     const reach = this.tapeAt < 0 ? -1 : Math.max(this.storedIndexOf(this.tapeAt), this.play.head === null ? 0 : this.play.storedFrom);
+
+    const heldAtEnd = this.atPrefixEnd;
     const keep = this.tapeAt >= 0 && (!changed || reach + this.o.horizon < same);
     this.sol = sol;
     this.tape = tape;
+    this.tapeFire = tapeHasFire(tape);
+    this.tapeMask = this.tapeFire ? meetMask(this.col, tape, this.S) : null;
     this.walkPlans.clear();
-    this.tapeEnd = playableEnd(sol, tape);
+    this.tapeEnd = playableEnd(sol, tape, this.S);
     this.clipped = this.tapeEnd < newN - 1;
     this.tapeRests = this.restsAt(tape.states);
-    this.storedGrabs = this.o.aimThrows ? grabPoints(routeOf(tape.inputs, tape.states)) : null;
+    this.storedGrabs = this.o.aimThrows ? grabPoints(routeOf(tape.inputs, tape.states, this.S)) : null;
+
+    if (this.cutSection >= 0) {
+      const k = this.cutSection;
+      if (newN > oldN || same <= this.sectionStart(old, k)) {
+        this.giveUpWait = GIVE_UP_RETRY_TICKS;
+        this.uncut(`the route changed: trying section ${k + 1} again`);
+      } else {
+        this.tapeEnd = Math.min(this.tapeEnd, this.sectionStart(tape, k));
+        this.clipped = true;
+      }
+    }
 
     const more = this.tapeEnd > oldEnd || same <= oldEnd;
     const wake = this.clipped ? more : newN > oldN || changed || sol.complete;
-    if (wake) {
+
+    const holdOn = this.o.loopPrefix && heldAtEnd;
+    if (wake && !holdOn) {
       this.waiting = false;
       this.atPrefixEnd = false;
       this.prefixKillAt = -1;
@@ -577,11 +836,32 @@ export class GoresDriver {
     }
 
     if (this.job !== null && changed && Math.max(this.job.endStored, old.gateAt[this.job.goalSection] ?? oldEnd) >= same) this.job = null;
-    if (keep) {
+    if (holdOn) {
+      this.note(`the solution grew to ${sol.solvedPrefix} of ${sol.total} sections while the tee was held at the end of the playable route: its /kill stands, the next life plays the longer route`);
+      return;
+    }
+    if (keep && !(wake && heldAtEnd)) {
       this.note(`the solution grew to ${sol.solvedPrefix} of ${sol.total} sections, place kept`);
       return;
     }
-    if (this.tapeAt >= 0) this.note(`the solution changed under the tee (from tick ${same} on): finding the route again`);
+
+    if (this.o.loopPrefix && !keep && this.tapeAt >= 0 && this.aligned && same <= reach) {
+      this.note(`the solution changed under the tee (from tick ${same} on, the tee at tick ${reach}): /kill, the next life plays it from the start`);
+      this.tapeAt = -1;
+      this.play = this.storedPlay;
+      this.job = null;
+      this.walker = null;
+      this.approachJob = null;
+      this.driftCount = 0;
+      this.offCount = 0;
+      this.atPrefixEnd = true;
+      this.changedUnder = true;
+      this.prefixAsks = 0;
+      this.prefixKillAt = -1;
+      return;
+    }
+    if (keep) this.note(`the solution grew to ${sol.solvedPrefix} of ${sol.total} sections, the tee was held at the end of the playable route: finding the route again`);
+    else if (this.tapeAt >= 0) this.note(`the solution changed under the tee (from tick ${same} on): finding the route again`);
     this.tapeAt = -1;
     this.play = this.storedPlay;
     this.job = null;
@@ -597,8 +877,9 @@ export class GoresDriver {
     try {
       r = this.decide(self, tick, lag);
 
-      if (r.input.fire !== 0 || (self.hookedPlayer >= 0 && r.input.hook !== 0)) {
-        r = { input: { ...r.input, fire: 0, hook: self.hookedPlayer >= 0 ? 0 : r.input.hook }, kill: r.kill };
+      const keepFire = this.tapeFire && this.tapeLive;
+      if ((r.input.fire !== 0 && !keepFire) || (self.hookedPlayer >= 0 && r.input.hook !== 0)) {
+        r = { input: { ...r.input, fire: keepFire ? r.input.fire : 0, hook: self.hookedPlayer >= 0 ? 0 : r.input.hook }, kill: r.kill };
       }
     } catch (e) {
       this.job = null;
@@ -608,10 +889,13 @@ export class GoresDriver {
       r = { input: this.idle, kill: false };
     }
     if (self.alive) {
+
+      const decided = r.input;
+      if (this.tapeFire) r = { input: this.wire(decided, this.predWeapon), kill: r.kill };
       this.sent.push({ tick, input: r.input });
-      while (this.sent.length > 0 && this.sent[0].tick + lag + 4 < tick) this.sent.shift();
-      if (r.input !== this.idle) {
-        this.lastInput = r.input;
+      while (this.sent.length > 0 && this.sent[0].tick + lag + 4 < tick) this.inputBefore = (this.sent.shift() as { input: PlayerInput }).input;
+      if (decided !== this.idle) {
+        this.lastInput = decided;
         this.played = true;
       }
       try {
@@ -631,9 +915,11 @@ export class GoresDriver {
     }
     this.lastStep = tick;
     this.onTape = false;
+    this.tapeLive = false;
     this.exactOn = false;
     if (!self.alive) {
       this.wasAlive = false;
+      this.freshChecked = true;
       return { input: this.idle, kill: false };
     }
     if (!this.wasAlive) {
@@ -650,13 +936,14 @@ export class GoresDriver {
       this.finishedAt = tick;
       this.stats.finishes++;
       this.stats.lastTicks = this.clock.time;
+      this.measured = this.clock.time;
       if (this.stats.bestTicks < 0 || this.clock.time < this.stats.bestTicks) this.stats.bestTicks = this.clock.time;
       this.forgetFailures();
 
       this.giveUpWait = GIVE_UP_RETRY_TICKS;
     }
     if (this.phase === "done") {
-      const again = this.o.repeatAfterTicks > 0 && this.finishedAt >= 0 && tick - this.finishedAt >= this.o.repeatAfterTicks && tick - this.lastKill >= this.o.killCooldownTicks;
+      const again = this.o.repeatAfterTicks > 0 && this.finishedAt >= 0 && tick - this.finishedAt >= this.o.repeatAfterTicks && tick - this.lastKill >= this.o.killCooldownTicks && !(this.killHold !== null && this.killHold(tick));
       if (again) {
         this.lastKill = tick;
 
@@ -671,11 +958,57 @@ export class GoresDriver {
       this.gaveUpValue = false;
       this.gaveUpAt = -1;
       this.forgetFailures();
+
+      if (this.lifeGaveUp) {
+        this.resetKillTimers(tick);
+        this.rejoinFailsRow = 0;
+        this.approachFails = 0;
+        this.approachSince = -1;
+      }
       this.note(`trying the route again (after ${Math.round(this.giveUpWait / 50)} s; the next wait is ${Math.round(Math.min(GIVE_UP_RETRY_MAX_TICKS, this.giveUpWait * 2) / 50)} s)`);
       this.giveUpWait = Math.min(GIVE_UP_RETRY_MAX_TICKS, this.giveUpWait * 2);
     }
     if (this.gaveUpValue && this.gaveUpAt < 0) this.gaveUpAt = tick;
+
+    if (this.cutSection >= 0) {
+      if (this.cutAt < 0 || this.cutAt > tick) this.cutAt = tick;
+      else if (tick - this.cutAt >= this.giveUpWait) {
+        const k = this.cutSection;
+        this.uncut(`trying section ${k + 1} again (after ${Math.round(this.giveUpWait / 50)} s; the next wait is ${Math.round(Math.min(GIVE_UP_RETRY_MAX_TICKS, this.giveUpWait * 2) / 50)} s)`);
+        this.giveUpWait = Math.min(GIVE_UP_RETRY_MAX_TICKS, this.giveUpWait * 2);
+      }
+    }
+
+    if (this.o.killAgain && !this.killAgainSpent && this.killAsked >= 0) {
+      if (tick - this.killAsked < this.o.killCooldownTicks) return { input: this.idle, kill: false };
+      if (this.killRepeats >= KILL_AGAIN_MAX) {
+
+        this.note(`/kill: asked again ${this.killRepeats} times and the life goes on (the server's kill delay is far longer than the gap): going on in this life`);
+        this.killAgainSpent = true;
+        this.killAsked = -1;
+        this.killRepeats = 0;
+      } else {
+        this.lastKill = tick;
+        this.killAsked = tick;
+        if (this.killRepeats++ === 0) this.note("/kill: the last one did not end the life (a server with a longer kill delay drops a /kill that comes too soon after the one before), asking again until it does");
+        return { input: this.idle, kill: true };
+      }
+    }
+    if (this.o.lineWait && !this.waiting && (this.gaveUpValue || this.tape === null)) return this.toLine(self, tick, lag);
     if (this.gaveUpValue || this.tape === null || this.waiting) return { input: this.idle, kill: false };
+
+    this.lineWalker = null;
+    this.lineJob = null;
+    this.atLine = false;
+
+    if (this.tapeFire && this.partnerTee !== null) {
+      if (!this.fireNoted) {
+        this.fireNoted = true;
+        this.note("the route fires a weapon and the other bot is on the server: standing (a blast would push it off its route)");
+      }
+      return { input: this.idle, kill: false };
+    }
+    this.fireNoted = false;
     if (!this.lived) {
       this.lived = true;
       this.stats.attempts++;
@@ -684,14 +1017,56 @@ export class GoresDriver {
 
     if (this.killAsked >= 0 && tick - this.killAsked < this.o.killCooldownTicks) return { input: this.idle, kill: false };
     this.killAsked = -1;
+
+    if (this.lineLife && !this.aligned && this.tape !== null) {
+      if (!this.farFrom(self.pos.x, self.pos.y, this.tape.states[FLAT_POS_X], this.tape.states[FLAT_POS_Y])) this.lineLife = false;
+      else if (tick - this.lastKill >= this.o.killCooldownTicks) {
+        this.lineLife = false;
+        this.lastKill = tick;
+        this.killAsked = tick;
+        this.note("/kill: a route to play, and the tee waits at the start line far from where it begins: the run from the spawn");
+        return { input: this.idle, kill: true };
+      } else return { input: this.idle, kill: false };
+    }
+    if (this.restartAsked && tick - this.lastKill >= this.o.killCooldownTicks) {
+      this.restartAsked = false;
+      this.lastKill = tick;
+      this.killAsked = tick;
+      this.note("/kill: a new run after a long hold");
+      return { input: this.idle, kill: true };
+    }
+    if (this.o.freshLife && !this.freshChecked) {
+      this.freshChecked = true;
+      if (!this.aligned && this.startedBefore?.() === true && tick - this.lastKill >= this.o.killCooldownTicks) {
+        this.lastKill = tick;
+        this.killAsked = tick;
+        this.note("/kill: the run starts from a fresh life (the server's clock may have started before the route)");
+        return { input: this.idle, kill: true };
+      }
+    }
     const why = this.killReason(self, tick);
     if (why !== null && tick - this.lastKill >= this.o.killCooldownTicks) {
+
+      if (this.o.killAgain && this.killAgainSpent && this.lifeFailed) {
+        this.lastKill = tick;
+        this.killAsked = tick;
+        if (!this.gaveUpValue) {
+          this.gaveUpValue = true;
+          this.gaveUpAt = tick;
+          this.lifeGaveUp = true;
+          this.note(`/kill: ${why}, and no /kill is taken in this life: giving up the run, ${this.o.lineWait ? "to the start line" : "standing"}`);
+        }
+        return { input: this.idle, kill: true };
+      }
       this.lastKill = tick;
       this.killAsked = tick;
       this.stats.kills++;
 
-      if (this.aligned) this.recordFailure();
-      else this.recordStartFailure();
+      if (!(this.o.killAgain && this.lifeFailed)) {
+        this.lifeFailed = true;
+        if (this.aligned) this.recordFailure();
+        else this.recordStartFailure();
+      }
       this.note(`/kill: ${why}`);
       return { input: this.idle, kill: true };
     }
@@ -714,9 +1089,38 @@ export class GoresDriver {
     this.sectionFailRun = k === this.lastFailedSection ? this.sectionFailRun + 1 : 1;
     this.lastFailedSection = k;
     if (this.sectionFailRun >= this.o.maxSectionFails && !this.gaveUpValue) {
+
+      const cut = this.o.cutOnGiveUp && this.tape !== null ? Math.min(this.tapeEnd, this.sectionStart(this.tape, k)) : 0;
+      if (cut >= CUT_MIN_TICKS) {
+        this.cutSection = k;
+        this.cutAt = -1;
+        this.tapeEnd = cut;
+        this.clipped = true;
+        this.note(`section ${k + 1} failed ${this.sectionFailRun} runs in a row: playing the route up to it, and it again when the route changes or in ${Math.round(this.giveUpWait / 50)} s`);
+        this.forgetFailures();
+        return;
+      }
       this.gaveUpValue = true;
-      this.note(`section ${k + 1} failed ${this.sectionFailRun} runs in a row, giving up and standing`);
+      this.note(`section ${k + 1} failed ${this.sectionFailRun} runs in a row, giving up and ${this.o.lineWait ? "waiting at the start line" : "standing"}`);
     }
+  }
+
+  private sectionStart(tape: Stitched, k: number): number {
+    return k <= 0 ? 0 : (tape.gateAt[k - 1] ?? this.tapeEnd);
+  }
+
+  private uncut(why: string): void {
+    if (this.cutSection < 0) return;
+    this.cutSection = -1;
+    this.cutAt = -1;
+    this.forgetFailures();
+    const sol = this.sol;
+    const tape = this.tape;
+    if (sol !== null && tape !== null) {
+      this.tapeEnd = playableEnd(sol, tape, this.S);
+      this.clipped = this.tapeEnd < tape.states.length / this.S - 1;
+    }
+    this.note(why);
   }
 
   private killReason(self: TeeState, tick: number): string | null {
@@ -760,6 +1164,12 @@ export class GoresDriver {
           return { input: this.idle, kill: false };
         }
       }
+
+      if (this.tapeFire && this.tape !== null && pred[FLAT_WEAPON] !== this.tape.states[FLAT_WEAPON] && (this.armSince < 0 || tick - this.armSince < SETTLE_MAX_TICKS) && this.holdScore(pred, this.idle) < 1e5 - this.o.holdTicks) {
+        if (this.armSince < 0) this.armSince = tick;
+        this.progressTick = tick;
+        return { input: { ...this.idle, wantedWeapon: this.tape.states[FLAT_WEAPON] + 1 }, kill: false };
+      }
       const input = this.startInput(pred, al, self, tick, lag);
       if (input !== null) return { input, kill: false };
       this.aligned = true;
@@ -772,6 +1182,13 @@ export class GoresDriver {
     const frozen = pred[FLAT_FREEZE_LEFT] > 0;
     let installed = false;
     let bearing = this.bearingOf(al);
+    if (bearing !== "on" && this.o.endHold && this.pastWholeEnd(tick, lag)) {
+      const N = this.playLength();
+      this.tapeAt = Math.max(this.tapeAt, N - 1);
+      this.onTape = false;
+      this.tapeLive = false;
+      return { input: this.inputAt(N - 2, pred[FLAT_POS_X], pred[FLAT_POS_Y], pred[FLAT_VEL_X], pred[FLAT_VEL_Y], emptyInput()), kill: false };
+    }
     if (bearing === "on") {
       this.job = null;
       this.driftCount = 0;
@@ -831,7 +1248,7 @@ export class GoresDriver {
     if (bearing !== "off" && (this.clipped || !(this.sol?.complete ?? false)) && al.index >= this.playLength() - PREFIX_END_TICKS) {
       this.atPrefixEnd = true;
       this.job = null;
-      this.note(`end of the playable route (${this.sol?.solvedPrefix ?? 0} of ${this.sol?.total ?? 0} sections${this.clipped ? ", it is cut where two sections do not join" : ""}): asking for a /kill and waiting for more`);
+      this.note(`end of the playable route (${this.sol?.solvedPrefix ?? 0} of ${this.sol?.total ?? 0} sections${this.clipped ? this.cutNote() : ""}): asking for a /kill and ${this.o.loopPrefix ? "playing it again" : "waiting for more"}`);
       return this.prefixEnd(self, tick, lag);
     }
 
@@ -849,6 +1266,7 @@ export class GoresDriver {
       this.tapeAt = al.index + 2;
       this.lastStored = this.storedIndexOf(al.index);
       this.onTape = bearing === "on";
+      this.tapeLive = true;
       return { input, kill: false };
     }
 
@@ -856,6 +1274,12 @@ export class GoresDriver {
     this.tapeAt = this.tapeAt >= 0 ? this.tapeAt + 2 : Math.max(0, al.near);
     if (al.near >= 0) this.lastStored = this.storedIndexOf(al.near);
     return { input: this.hold(pred, al), kill: false };
+  }
+
+  private pastWholeEnd(tick: number, lag: number): boolean {
+    if (this.clipped || !(this.sol?.complete ?? false) || this.job !== null || this.offCount > 0 || this.tapeAt < this.playLength() - 1) return false;
+    if (this.endSince < 0) this.endSince = tick;
+    return tick - this.endSince <= lag + END_HOLD_TICKS;
   }
 
   private bearingOf(al: Align): Bearing {
@@ -874,6 +1298,19 @@ export class GoresDriver {
   private prefixEnd(self: TeeState, tick: number, lag: number): RaceStep {
     const ask = this.prefixKillAt < 0 ? tick - this.lastKill >= this.o.killCooldownTicks : tick - this.prefixKillAt >= PREFIX_REASK_TICKS;
     if (ask) {
+
+      if (this.changedUnder && this.prefixAsks >= KILL_AGAIN_MAX) {
+        this.note(`the route changed under the tee and no /kill was taken in ${this.prefixAsks} asks: finding the route again`);
+        this.atPrefixEnd = false;
+        this.changedUnder = false;
+        this.prefixKillAt = -1;
+
+        this.resetKillTimers(tick);
+        return { input: this.hold(this.predict(self, tick, lag), null), kill: false };
+      }
+
+      if (this.keysInFlight(tick, lag)) return { input: this.idle, kill: false };
+      this.prefixAsks++;
       this.lastKill = tick;
       this.prefixKillAt = tick;
       this.forgetFailures();
@@ -883,29 +1320,162 @@ export class GoresDriver {
     return { input: this.hold(this.predict(self, tick, lag), null), kill: false };
   }
 
+  setSwitchSeed(seed: ((sim: SimWorld) => void) | null): void {
+    this.switchSeed = seed;
+  }
+
   private predict(self: TeeState, tick: number, lag: number): Float64Array {
     const sim = this.predSim;
+    const p = this.partnerTee;
     const k = tick - this.shadowFrom;
-    if (this.shadowFrom >= 0 && k >= 1 && k <= this.shadowCount && this.agrees(self, (k - 1) * S)) sim.loadFlat(0, this.shadow, (k - 1) * S);
-    else sim.applyTeeState(0, { ...self, id: 0 });
-    sim.saveFlat(0, this.base, 0);
+
+    const edge = this.tapeFire ? this.fireLanded(tick - 1, lag) : 0;
+    const wish = this.tapeFire ? this.wishLanded(tick - 1, lag) : 0;
+    if (this.shadowFrom >= 0 && k >= 1 && k <= this.shadowCount && this.agrees(self, (k - 1) * this.S)) this.load(sim, this.shadow, (k - 1) * this.S, edge, this.shadowShots[k - 1] ?? null, wish);
+    else {
+
+      sim.applyTeeState(0, p === null ? { ...self, id: 0 } : { ...self, id: 0, hookedPlayer: simIdOf(self.hookedPlayer, p.id, PARTNER_SIM_ID) });
+      if (this.tapeFire) {
+
+        sim.applyWeapons(0, { ...self, id: 0 });
+        sim.clearEntities();
+        sim.clearInputEdges(0, edge, wish);
+      }
+    }
+    if (this.tapeFire) {
+      this.rollEdge = this.fireLanded(tick + lag - 1, lag) & 1;
+      this.rollWish = this.wishLanded(tick + lag - 1, lag);
+    }
+
+    this.switchSeed?.(sim);
+
+    sim.clockAt(tick);
+    this.roll.clockBase = sim.clockBase;
+    if (this.rollPartner !== null) this.rollPartner.clockBase = sim.clockBase;
+    sim.saveFlat(0, this.base, 0, this.S);
+    if (this.tapeFire) this.baseShots = sim.saveShots();
+
+    if (p !== null) {
+      sim.applyTeeState(PARTNER_SIM_ID, this.partnerAs(p, self.id));
+      sim.saveFlat(PARTNER_SIM_ID, this.partnerBase, 0, this.S);
+    }
     this.baseTick = tick;
     let held = this.idle;
     for (const s of this.sent) if (s.tick + lag <= tick) held = s.input;
     for (let k = 0; k < lag; k++) {
       for (const s of this.sent) if (s.tick + lag === tick + k) held = s.input;
       sim.setInput(0, held);
+      if (p !== null) sim.setInput(PARTNER_SIM_ID, this.partnerInput);
       sim.step();
     }
-    sim.saveFlat(0, this.pred, 0);
+    sim.saveFlat(0, this.pred, 0, this.S);
+    if (this.tapeFire) {
+      this.predShots = sim.saveShots();
+      this.predWeapon = this.pred[FLAT_WEAPON];
+    }
+    if (p !== null) sim.saveFlat(PARTNER_SIM_ID, this.partnerPred, 0, this.S);
     return this.pred;
+  }
+
+  setPartner(tee: TeeState | null): void {
+    if (tee === null || !tee.alive) {
+      if (this.partnerTee !== null) {
+        this.predSim.removeTee(PARTNER_SIM_ID);
+
+        this.shadowFrom = -1;
+      }
+      this.partnerTee = null;
+      return;
+    }
+    if (this.partnerTee === null) {
+      this.predSim.addTee(PARTNER_SIM_ID, { x: 0, y: 0 });
+      this.shadowFrom = -1;
+    }
+
+    if (this.rollPartner === null) {
+
+      this.rollPartner = new SimWorld(this.col, { respawnDelayTicks: 1_000_000, pickups: true });
+      this.rollPartner.clockBase = this.predSim.clockBase;
+      this.rollPartner.addTee(0, { x: 0, y: 0 });
+      this.rollPartner.addTee(PARTNER_SIM_ID, { x: 0, y: 0 });
+    }
+    this.partnerTee = tee;
+    this.partnerInput = this.partnerInputOf(tee);
+
+    this.rollPartner.applyTeeState(PARTNER_SIM_ID, this.partnerAs(tee, -1));
+  }
+
+  private rollIn(): SimWorld {
+    return this.partnerTee !== null && this.rollPartner !== null ? this.rollPartner : this.roll;
+  }
+
+  private partnerAs(p: TeeState, selfId: number): TeeState {
+
+    return { ...p, id: PARTNER_SIM_ID, hookedPlayer: simIdOf(p.hookedPlayer, selfId, 0), ddnetFlags: simFlagsOf(p) };
+  }
+
+  private partnerInputOf(t: TeeState): PlayerInput {
+    const a = wireAngleRad(t.angle);
+    const i = emptyInput();
+    i.direction = t.direction;
+    i.targetX = Math.round(Math.cos(a) * 100);
+    i.targetY = Math.round(Math.sin(a) * 100);
+    i.hook = t.hookState === HOOK_FLYING || t.hookState === HOOK_GRABBED ? 1 : 0;
+    return i;
+  }
+
+  private wire(input: PlayerInput, weapon: number): PlayerInput {
+    const raw = input.fire & 1;
+    this.fireCount = countFire(this.fireCount, this.firePrev, raw, FIRE_RELEASE_STEP);
+    this.firePrev = raw;
+    const wish = input.wantedWeapon !== 0 || weapon < 0 ? input.wantedWeapon : weapon + 1;
+    return input.fire === this.fireCount && input.wantedWeapon === wish ? input : { ...input, fire: this.fireCount, wantedWeapon: wish };
+  }
+
+  private landed(t: number, lag: number): PlayerInput | null {
+    let f = this.inputBefore;
+    for (const x of this.sent) if (x.tick + lag <= t) f = x.input;
+    return f;
+  }
+
+  private fireLanded(t: number, lag: number): number {
+    return this.landed(t, lag)?.fire ?? 0;
+  }
+
+  private wishLanded(t: number, lag: number): number {
+    return this.landed(t, lag)?.wantedWeapon ?? 0;
+  }
+
+  private load(sim: SimWorld, buf: Float64Array, off: number, edge = 0, shots: ShotsState | null = null, wish = 0): void {
+    sim.loadFlat(0, buf, off, this.S);
+    if (!this.tapeFire) return;
+    if (shots === null) sim.clearEntities();
+    else sim.loadShots(shots);
+    sim.clearInputEdges(0, edge, wish);
+  }
+
+  private live(roll: SimWorld, input: PlayerInput): PlayerInput {
+    if (this.partnerTee === null) return input;
+    const caught = (roll.coreOf(0) as CharacterCore).hookedPlayer >= 0;
+    const strip = input.fire !== 0 && !this.tapeFire;
+    if (!strip && !(caught && input.hook !== 0)) return input;
+    return { ...input, fire: strip ? 0 : input.fire, hook: caught ? 0 : input.hook };
+  }
+
+  private loadRoll(st: Float64Array): void {
+    const roll = this.rollIn();
+    this.load(roll, st, 0, this.rollEdge, st === this.pred ? this.predShots : null, this.rollWish);
+    if (this.partnerTee !== null) {
+      roll.loadFlat(PARTNER_SIM_ID, this.partnerPred, 0, this.S);
+      roll.setInput(PARTNER_SIM_ID, this.partnerInput);
+    }
   }
 
   private restsAt(states: Float64Array): boolean {
 
     if (Math.abs(states[FLAT_VEL_X]) > REST_SPEED || states[FLAT_VEL_Y] !== 0 || states[FLAT_FREEZE_LEFT] > 0) return false;
     const roll = this.roll;
-    roll.loadFlat(0, states, 0);
+    this.load(roll, states, 0);
     roll.setInput(0, this.idle);
     roll.step();
     const core = roll.coreOf(0) as CharacterCore;
@@ -923,7 +1493,9 @@ export class GoresDriver {
 
       self.hookPos.x === sh[o + FLAT_HOOK_X] &&
       self.hookPos.y === sh[o + FLAT_HOOK_Y] &&
-      self.frozen === sh[o + FLAT_FREEZE_LEFT] > 0
+      self.frozen === sh[o + FLAT_FREEZE_LEFT] > 0 &&
+
+      (self.teleCheckpoint === undefined || self.teleCheckpoint === sh[o + FLAT_TELE_CHECKPOINT])
     );
   }
 
@@ -932,16 +1504,19 @@ export class GoresDriver {
     const from = this.baseTick;
     if (from < 0 || tick < from) return;
     const sim = this.predSim;
-    sim.loadFlat(0, this.base, 0);
+    this.load(sim, this.base, 0, this.tapeFire ? this.fireLanded(from - 1, lag) : 0, this.baseShots, this.tapeFire ? this.wishLanded(from - 1, lag) : 0);
+    if (this.partnerTee !== null) sim.loadFlat(PARTNER_SIM_ID, this.partnerBase, 0, this.S);
     let held = this.idle;
     for (const s of this.sent) if (s.tick + lag <= from) held = s.input;
     const n = Math.min(SHADOW_TICKS, tick - from + lag + 2);
     for (let k = 0; k < n; k++) {
       for (const s of this.sent) if (s.tick + lag === from + k) held = s.input;
       sim.setInput(0, held);
+      if (this.partnerTee !== null) sim.setInput(PARTNER_SIM_ID, this.partnerInput);
       sim.step();
       if (!sim.isAlive(0)) return;
-      sim.saveFlat(0, this.shadow, k * S);
+      sim.saveFlat(0, this.shadow, k * this.S, this.S);
+      if (this.tapeFire) this.shadowShots[k] = sim.saveShots();
     }
     this.shadowFrom = from;
     this.shadowCount = n;
@@ -953,12 +1528,12 @@ export class GoresDriver {
     const first = this.lastStep + 2;
     if (first >= tick || first + 1 + lag < earliest) return out;
     const k = tick - this.shadowFrom;
-    if (!(this.shadowFrom >= 0 && k >= 1 && k <= this.shadowCount && this.agrees(self, (k - 1) * S))) return out;
+    if (!(this.shadowFrom >= 0 && k >= 1 && k <= this.shadowCount && this.agrees(self, (k - 1) * this.S))) return out;
 
     const ex = this.exact;
     if (this.exactOn && ex !== null && !this.aligned && this.tape !== null) {
       for (let d = first; d < tick && ex.next < ex.inputs.length; d += 2) {
-        const input = ex.inputs[ex.next++];
+        const input = this.tapeFire ? this.wire(ex.inputs[ex.next++], this.predWeapon) : ex.inputs[ex.next++];
         this.sent.push({ tick: d, input });
         out.push({ tick: d, input });
         this.lastStep = d;
@@ -975,13 +1550,14 @@ export class GoresDriver {
     if (!this.onTape || this.tape === null || this.job !== null || this.atPrefixEnd || this.waiting || this.gaveUpValue || this.tapeAt < 0) return out;
     for (let d = first; d < tick; d += 2) {
       if (this.tapeAt >= this.playLength() - 1 - PREFIX_END_TICKS) break;
-      const input = this.inputOf(this.tapeAt);
+      const decided = this.inputOf(this.tapeAt);
+      const input = this.tapeFire ? this.wire(decided, (this.tape as Stitched).states[this.storedIndexOf(this.tapeAt) * this.S + FLAT_WEAPON]) : decided;
       this.sent.push({ tick: d, input });
       out.push({ tick: d, input });
       this.lastStored = this.storedIndexOf(this.tapeAt);
       this.tapeAt += 2;
       this.lastStep = d;
-      if (input !== this.idle) this.lastInput = input;
+      if (decided !== this.idle) this.lastInput = decided;
     }
     if (out.length > 0) {
       try {
@@ -1005,7 +1581,7 @@ export class GoresDriver {
 
   private offOf(k: number): number {
     const p = this.play;
-    return (p.head !== null && k <= p.headTicks ? k : p.storedFrom + k - p.headTicks) * S;
+    return (p.head !== null && k <= p.headTicks ? k : p.storedFrom + k - p.headTicks) * this.S;
   }
 
   private inputOf(k: number): PlayerInput {
@@ -1055,20 +1631,20 @@ export class GoresDriver {
   }
 
   private headOf(inputs: PlayerInput[], states: Float64Array): Head {
-    return { inputs, states, grabs: this.o.aimThrows ? grabPoints(routeOf(inputs, states)) : null };
+    return { inputs, states, grabs: this.o.aimThrows ? grabPoints(routeOf(inputs, states, this.S)) : null };
   }
 
   private rollCost(pred: Float64Array, a: number): number {
     const N = this.playLength();
-    const roll = this.roll;
+    const roll = this.rollIn();
     const core = roll.coreOf(0) as CharacterCore;
-    roll.loadFlat(0, pred, 0);
+    this.loadRoll(pred);
     let played = 0;
     let along = 0;
     const head = this.play.head !== null && a < this.play.headTicks ? this.play.headTicks - a : Infinity;
     const horizon = Math.min(this.o.horizon, Math.max(2, head));
     for (let k = 0; k < horizon; k++) {
-      if ((k & 1) === 0) roll.setInput(0, this.inputAt(Math.min(a + k, N - 2), core.pos.x, core.pos.y, core.vel.x, core.vel.y, this.aimBuf));
+      if ((k & 1) === 0) roll.setInput(0, this.live(roll, this.inputAt(Math.min(a + k, N - 2), core.pos.x, core.pos.y, core.vel.x, core.vel.y, this.aimBuf)));
       roll.step();
       played++;
       if (!roll.isAlive(0)) return Infinity;
@@ -1076,14 +1652,16 @@ export class GoresDriver {
       if (k % 3 === 2) along += this.distTo(a + played, core, roll.freezeTicksOf(0) > 0);
     }
     const frozen = roll.freezeTicksOf(0) > 0;
-    let c = this.distTo(Math.min(a + played, N - 1), core, frozen) + along / 10;
-    if (frozen && Math.abs(core.vel.x) < 0.3 && Math.abs(core.vel.y) < 0.6 && (this.col.isAnyFreeze(core.pos.x, core.pos.y) || roll.isDeepFrozen(0))) c += 1000;
+    const end = Math.min(a + played, N - 1);
+    let c = this.distTo(end, core, frozen) + along / 10;
+
+    if (frozen && Math.abs(core.vel.x) < 0.3 && Math.abs(core.vel.y) < 0.6 && (this.col.isAnyFreeze(core.pos.x, core.pos.y) || roll.isDeepFrozen(0)) && !(this.o.ownFreeze && this.arrOf(end)[this.offOf(end) + FLAT_FREEZE_LEFT] > 0)) c += 1000;
     return c;
   }
 
   private immediate(pred: Float64Array, k: number): number {
     const roll = this.roll;
-    roll.loadFlat(0, pred, 0);
+    this.load(roll, pred, 0, this.rollEdge, this.predShots, this.rollWish);
     return this.distTo(k, roll.coreOf(0) as CharacterCore, pred[FLAT_FREEZE_LEFT] > 0);
   }
 
@@ -1107,7 +1685,7 @@ export class GoresDriver {
   private alignGlobal(pred: Float64Array): Align {
     const N = this.playLength();
     const roll = this.roll;
-    roll.loadFlat(0, pred, 0);
+    this.load(roll, pred, 0, this.rollEdge, this.predShots, this.rollWish);
     const core = roll.coreOf(0) as CharacterCore;
     const frozen = pred[FLAT_FREEZE_LEFT] > 0;
     let bi = -1;
@@ -1152,8 +1730,10 @@ export class GoresDriver {
   private hold(pred: Float64Array, al: Align | null): PlayerInput {
     const N = this.playLength();
     const at = al !== null && al.near >= 0 ? al.near : this.tapeAt;
-    const cands = [this.idle, this.lastInput];
-    if (at >= 0) cands.push(this.inputAt(Math.min(N - 2, at), pred[FLAT_POS_X], pred[FLAT_POS_Y], pred[FLAT_VEL_X], pred[FLAT_VEL_Y], emptyInput()));
+
+    const dry = (i: PlayerInput): PlayerInput => (this.tapeFire && i.fire !== 0 ? { ...i, fire: 0 } : i);
+    const cands = [this.idle, dry(this.lastInput)];
+    if (at >= 0) cands.push(dry(this.inputAt(Math.min(N - 2, at), pred[FLAT_POS_X], pred[FLAT_POS_Y], pred[FLAT_VEL_X], pred[FLAT_VEL_Y], emptyInput())));
     let best = this.idle;
     let bestScore = Infinity;
     for (const c of cands) {
@@ -1167,11 +1747,11 @@ export class GoresDriver {
   }
 
   private holdScore(pred: Float64Array, input: PlayerInput): number {
-    const roll = this.roll;
+    const roll = this.rollIn();
     const core = roll.coreOf(0) as CharacterCore;
-    roll.loadFlat(0, pred, 0);
+    this.loadRoll(pred);
     for (let t = 0; t < this.o.holdTicks; t++) {
-      if ((t & 1) === 0) roll.setInput(0, input);
+      if ((t & 1) === 0) roll.setInput(0, this.live(roll, input));
       roll.step();
       if (!roll.isAlive(0)) return 1e6;
       if (roll.freezeTicksOf(0) > 0) return 1e5 - t;
@@ -1181,30 +1761,30 @@ export class GoresDriver {
   }
 
   private rolledAhead(st: Float64Array, input: PlayerInput, ticks: number): Float64Array | null {
-    const roll = this.roll;
-    roll.loadFlat(0, st, 0);
+    const roll = this.rollIn();
+    this.loadRoll(st);
     for (let t = 0; t < ticks; t++) {
-      if ((t & 1) === 0) roll.setInput(0, input);
+      if ((t & 1) === 0) roll.setInput(0, this.live(roll, input));
       roll.step();
       if (!roll.isAlive(0)) return null;
     }
-    const out = new Float64Array(S);
-    roll.saveFlat(0, out, 0);
+    const out = new Float64Array(this.S);
+    roll.saveFlat(0, out, 0, this.S);
     return out;
   }
 
   private rolledAlong(st: Float64Array, a: number, ticks: number): Float64Array | null {
     const N = this.playLength();
-    const roll = this.roll;
+    const roll = this.rollIn();
     const core = roll.coreOf(0) as CharacterCore;
-    roll.loadFlat(0, st, 0);
+    this.loadRoll(st);
     for (let t = 0; t < ticks; t++) {
-      if ((t & 1) === 0) roll.setInput(0, this.inputAt(Math.min(a + t, N - 2), core.pos.x, core.pos.y, core.vel.x, core.vel.y, this.aimBuf));
+      if ((t & 1) === 0) roll.setInput(0, this.live(roll, this.inputAt(Math.min(a + t, N - 2), core.pos.x, core.pos.y, core.vel.x, core.vel.y, this.aimBuf)));
       roll.step();
       if (!roll.isAlive(0)) return null;
     }
-    const out = new Float64Array(S);
-    roll.saveFlat(0, out, 0);
+    const out = new Float64Array(this.S);
+    roll.saveFlat(0, out, 0, this.S);
     return out;
   }
 
@@ -1230,7 +1810,14 @@ export class GoresDriver {
 
       const want = this.startLoose || tape.states[FLAT_VEL_X] === 0 ? null : tape.states[FLAT_VEL_X];
       const speedOk = restSpeed(pred[FLAT_VEL_X], want);
-      if (pred[FLAT_POS_X] === x0 && pred[FLAT_POS_Y] === y0 && speedOk && pred[FLAT_VEL_Y] === 0 && pred[FLAT_FREEZE_LEFT] <= 0) return null;
+      if (pred[FLAT_POS_X] === x0 && pred[FLAT_POS_Y] === y0 && speedOk && pred[FLAT_VEL_Y] === 0 && pred[FLAT_FREEZE_LEFT] <= 0) {
+
+        if (!this.o.startSeen) return null;
+        const seen = self.pos.x === x0 && self.pos.y === y0 && restSpeed(self.vel.x, want) && self.vel.y === 0 && !self.frozen;
+        if (seen || !this.keysInFlight(tick, lag)) return null;
+        this.progressTick = tick;
+        return this.idle;
+      }
     } else if (this.bearingOf(al) === "on") return null;
     if (!this.tapeRests) {
       if (near) return null;
@@ -1249,7 +1836,7 @@ export class GoresDriver {
     }
     const ex = this.exact;
     if (ex !== null) {
-      const o = ex.next * S;
+      const o = ex.next * this.S;
       const onPlan = ex.next < ex.inputs.length && pred[FLAT_POS_X] === ex.states[o + FLAT_POS_X] && pred[FLAT_POS_Y] === ex.states[o + FLAT_POS_Y] && pred[FLAT_VEL_X] === ex.states[o + FLAT_VEL_X] && pred[FLAT_VEL_Y] === ex.states[o + FLAT_VEL_Y];
       if (onPlan) {
         this.exactOn = true;
@@ -1298,9 +1885,16 @@ export class GoresDriver {
     return input;
   }
 
+  private keysInFlight(tick: number, lag: number): boolean {
+    for (const s of this.sent) if (s.tick > tick - lag - 4 && (s.input.direction !== 0 || s.input.jump !== 0 || s.input.hook !== 0)) return true;
+    return false;
+  }
+
   private farFromStart(pred: Float64Array, x0: number, y0: number): boolean {
-    const x = pred[FLAT_POS_X];
-    const y = pred[FLAT_POS_Y];
+    return this.farFrom(pred[FLAT_POS_X], pred[FLAT_POS_Y], x0, y0);
+  }
+
+  private farFrom(x: number, y: number, x0: number, y0: number): boolean {
     const far = (px: number, py: number): boolean => Math.hypot(x - px, y - py) > FAR_FROM_START_PX;
     return far(x0, y0) && this.spawns.every((s) => far(s.x, s.y));
   }
@@ -1313,7 +1907,7 @@ export class GoresDriver {
 
   private exactWalkCached(from: Float64Array, x0: number, y0: number, vx0: number | null, nodes: number): { inputs: PlayerInput[]; states: Float64Array } | null {
     const flat: number[] = [];
-    for (let i = 1; i < S; i++) flat.push(i === FLAT_LEFT_WALL ? 1 : from[i]);
+    for (let i = 1; i < this.S; i++) flat.push(i === FLAT_LEFT_WALL ? 1 : from[i]);
     const key = `${flat.join(",")}|${x0},${y0},${vx0},${nodes}`;
     const hit = this.walkPlans.get(key);
     if (hit !== undefined) return hit;
@@ -1329,28 +1923,28 @@ export class GoresDriver {
     const inputs = [-1, 0, 1].map((d) => ({ ...emptyInput(), direction: d }));
 
     const play = (dirs: readonly number[]): Float64Array | null => {
-      const out = new Float64Array((dirs.length + 1) * S);
-      out.set(from.subarray(0, S), 0);
-      roll.loadFlat(0, from, 0);
+      const out = new Float64Array((dirs.length + 1) * this.S);
+      out.set(from.subarray(0, this.S), 0);
+      this.load(roll, from, 0);
       for (let i = 0; i < dirs.length; i++) {
         roll.setInput(0, inputs[dirs[i]]);
         roll.step();
         roll.step();
         if (!roll.isAlive(0) || roll.freezeTicksOf(0) > 0) return null;
-        roll.saveFlat(0, out, (i + 1) * S);
-        if (out[(i + 1) * S + FLAT_POS_Y] !== y0) return null;
+        roll.saveFlat(0, out, (i + 1) * this.S, this.S);
+        if (out[(i + 1) * this.S + FLAT_POS_Y] !== y0) return null;
       }
       return out;
     };
 
     const toward = from[FLAT_POS_X] < x0 ? 2 : 0;
     const runs: { dirs: number[]; end: Float64Array; off: number }[] = [];
-    const end = new Float64Array(S);
+    const end = new Float64Array(this.S);
     for (let k = 0; k <= EXACT_MAX_RUN; k++) {
       const dirs: number[] = new Array<number>(k).fill(toward);
 
       if (play(dirs) === null) continue;
-      roll.saveFlat(0, end, 0);
+      roll.saveFlat(0, end, 0, this.S);
 
       let ok = true;
       for (let c = 0; c < 16 && Math.abs(end[FLAT_VEL_X]) > REST_SPEED; c++) {
@@ -1362,7 +1956,7 @@ export class GoresDriver {
           ok = false;
           break;
         }
-        roll.saveFlat(0, end, 0);
+        roll.saveFlat(0, end, 0, this.S);
         if (end[FLAT_POS_Y] !== y0) {
           ok = false;
           break;
@@ -1383,7 +1977,7 @@ export class GoresDriver {
       const dirs = [...r.dirs, ...fine];
       const states = play(dirs);
       if (states === null) continue;
-      const o = dirs.length * S;
+      const o = dirs.length * this.S;
       if (states[o + FLAT_POS_X] !== x0 || !restSpeed(states[o + FLAT_VEL_X], vx0) || states[o + FLAT_VEL_Y] !== 0) continue;
       return { inputs: dirs.map((d) => inputs[d]), states };
     }
@@ -1396,11 +1990,11 @@ export class GoresDriver {
     const cap = Math.max(1, Math.ceil(budget.left * EXACT_FINE_SHARE));
     const roll = this.roll;
     const reach = Math.abs(from[FLAT_POS_X] - x0) + EXACT_FINE_PX;
-    let states = new Float64Array(1024 * S);
+    let states = new Float64Array(1024 * this.S);
     const parent: number[] = [-1];
     const dirOf: number[] = [0];
     const depth: number[] = [0];
-    states.set(from.subarray(0, S), 0);
+    states.set(from.subarray(0, this.S), 0);
     const seen = new Set<number>();
 
     const keyOf = (st: Float64Array, o: number): number => (Math.round(st[o + FLAT_POS_X]) * 16384 + Math.round(st[o + FLAT_VEL_X] * 256) + 8192) * 2 + (st[o + FLAT_VEL_Y] !== 0 ? 1 : 0);
@@ -1451,19 +2045,19 @@ export class GoresDriver {
       const n = pop();
       if (depth[n] >= EXACT_MAX_DECISIONS) continue;
       for (let a = 0; a < 3 && goal < 0; a++) {
-        roll.loadFlat(0, states, n * S);
+        this.load(roll, states, n * this.S);
         roll.setInput(0, inputs[a]);
         roll.step();
         roll.step();
         if (!roll.isAlive(0) || roll.freezeTicksOf(0) > 0) continue;
         const m = parent.length;
-        if ((m + 1) * S > states.length) {
+        if ((m + 1) * this.S > states.length) {
           const grown = new Float64Array(states.length * 2);
           grown.set(states);
           states = grown;
         }
-        roll.saveFlat(0, states, m * S);
-        const o = m * S;
+        roll.saveFlat(0, states, m * this.S, this.S);
+        const o = m * this.S;
         if (states[o + FLAT_POS_Y] !== y0 || Math.abs(states[o + FLAT_VEL_Y]) > 1 || Math.abs(states[o + FLAT_POS_X] - x0) > reach) continue;
         const k = keyOf(states, o);
         if (seen.has(k)) continue;
@@ -1520,6 +2114,73 @@ export class GoresDriver {
     yield* fieldOfGen(this.col, goal, s.v ?? DEFAULT_SEARCH.v, s.gores ?? DEFAULT_SEARCH.gores);
   }
 
+  private lineTile(): { tx: number; ty: number } | null {
+    if (this.lineTileCache !== undefined) return this.lineTileCache;
+    const c = this.source.course;
+    const w = this.col.width;
+    const h = this.col.height;
+    let out: { tx: number; ty: number } | null = null;
+    if (c.startLine > 0) {
+      const line = c.toFinish[c.path[c.startLine]];
+      const cost = c.toFinishBefore ?? c.toFinish;
+      const near = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i++) {
+        if (!raceTileAt(this.col, i, TILE_START)) continue;
+        const x = i % w;
+        const y = Math.floor(i / w);
+        for (let ny = Math.max(0, y - 2); ny <= Math.min(h - 1, y + 2); ny++) for (let nx = Math.max(0, x - 2); nx <= Math.min(w - 1, x + 2); nx++) near[ny * w + nx] = 1;
+      }
+      let best = Infinity;
+      for (let i = 0; i < w * (h - 1); i++) {
+        if (near[i] === 1 || !(c.toFinish[i] > line) || !(cost[i] < best)) continue;
+        const cx = (i % w) * TILE + TILE / 2;
+        const cy = Math.floor(i / w) * TILE + TILE / 2;
+        if (this.col.isSolid(cx, cy) || this.col.isAnyFreeze(cx, cy) || !this.col.isSolid(cx, cy + TILE)) continue;
+        best = cost[i];
+        out = { tx: i % w, ty: Math.floor(i / w) };
+      }
+    }
+    this.lineTileCache = out;
+    return out;
+  }
+
+  private toLine(self: TeeState, tick: number, lag: number): RaceStep {
+    const to = this.lineTile();
+    if (to === null || this.lineFails >= MAX_LINE_FAILS || self.frozen) return { input: this.idle, kill: false };
+    this.lineLife = true;
+    const tx = Math.trunc(self.pos.x / TILE);
+    const ty = Math.trunc(self.pos.y / TILE);
+    const near = Math.abs(tx - to.tx) <= LINE_NEAR_TILES && Math.abs(ty - to.ty) <= 1;
+    if (this.lineWalker === null && this.lineJob === null && (near || this.lineWalked)) {
+      this.atLine = near;
+      return { input: this.idle, kill: false };
+    }
+    this.atLine = false;
+    const goal: PathGoal = { zone: [{ x0: to.tx - 1, y0: to.ty - 1, x1: to.tx + 1, y1: to.ty + 1 }], spots: [to], stop: true, thaw: true };
+    if (this.lineWalker === null) {
+      this.lineJob ??= this.approachField(goal);
+      try {
+        if (this.pumpGen(this.lineJob) === null) return { input: this.idle, kill: false };
+      } catch (e) {
+        this.note(`planning the way to the start line failed: ${messageOf(e)}`);
+        this.lineJob = null;
+        this.lineFails++;
+        return { input: this.idle, kill: false };
+      }
+      this.lineJob = null;
+      this.lineWalker = new PathWalker(this.col, goal, { tx, ty }, { search: this.source.search, clock: this.now, library: null, maxTicks: APPROACH_MAX_TICKS });
+      this.note(`nothing to play yet: walking to the start line at (${to.tx},${to.ty})`);
+    }
+    const input = this.lineWalker.step(self, tick, lag);
+    if (this.lineWalker.phase === "walking") return { input, kill: false };
+    if (this.lineWalker.phase === "failed") {
+      this.note(`walking to the start line failed (${this.lineWalker.reason})`);
+      this.lineFails++;
+    } else this.lineWalked = true;
+    this.lineWalker = null;
+    return { input: this.idle, kill: false };
+  }
+
   private rejoinOptions(tube: Float64Array, ticks: number): Partial<PathSearchOpts> {
     return {
       clearPx: REJOIN_CLEARANCE_PX,
@@ -1549,11 +2210,11 @@ export class GoresDriver {
     const follow = bearing === "drift" && al.index >= 0;
     const hold = follow ? null : this.hold(pred, al);
     let ahead = this.liveAhead();
-    let from: Float64Array | null = ahead <= 0 ? pred.slice(0, S) : hold === null ? this.rolledAlong(pred, al.index, ahead) : this.rolledAhead(pred, hold, ahead);
+    let from: Float64Array | null = ahead <= 0 ? pred.slice(0, this.S) : hold === null ? this.rolledAlong(pred, al.index, ahead) : this.rolledAhead(pred, hold, ahead);
     if (from === null) {
 
       ahead = 0;
-      from = pred.slice(0, S);
+      from = pred.slice(0, this.S);
     }
     const lo = Math.max(0, centre - REJOIN_LOOKBACK_TICKS);
     let hi = Math.min(N - 1, centre + ahead + this.o.rejoinWindowTicks);
@@ -1574,22 +2235,28 @@ export class GoresDriver {
     const gateStored = Math.min(this.tapeEnd, this.tape.gateAt[goalSection] ?? this.tapeEnd);
     const gatePlay = this.play.headTicks + (gateStored - this.play.storedFrom);
     const tubeHi = Math.min(N - 1, Math.max(hi, gatePlay + CORRIDOR_PAST_GATE_TICKS));
-    const win = new Float64Array((tubeHi - lo + 1) * S);
-    for (let k = lo; k <= tubeHi; k++) win.set(this.arrOf(k).subarray(this.offOf(k), this.offOf(k) + S), (k - lo) * S);
+    const win = new Float64Array((tubeHi - lo + 1) * this.S);
+    for (let k = lo; k <= tubeHi; k++) win.set(this.arrOf(k).subarray(this.offOf(k), this.offOf(k) + this.S), (k - lo) * this.S);
     const s = sol.sections[goalSection];
     const section: Section = { idx: goalSection, label: `s${goalSection}`, from: s.from, to: s.to, tiles: 0, ...(s.tele === true ? { tele: true as const } : {}) };
     const goal = this.source.goal(section);
     const around = { tx: Math.trunc(from[FLAT_POS_X] / TILE), ty: Math.trunc(from[FLAT_POS_Y] / TILE) };
-    return { gen: this.rejoinSearch(from, win, hi - lo, tubeHi - lo, goal, around), base: lo, hi, startTick: tick, ahead, hold, goalSection, endStored, decisions: 0, done: null };
+
+    let skip: Uint8Array | null = null;
+    if (this.tapeMask !== null) {
+      skip = new Uint8Array(tubeHi - lo + 1);
+      for (let k = lo; k <= tubeHi; k++) skip[k - lo] = this.unmeetable(k) ? 1 : 0;
+    }
+    return { gen: this.rejoinSearch(from, win, hi - lo, tubeHi - lo, goal, around, skip), base: lo, hi, startTick: tick, ahead, hold, goalSection, endStored, decisions: 0, done: null };
   }
 
-  private *rejoinSearch(start: Float64Array, win: Float64Array, ticks: number, tubeTicks: number, goal: PathGoal, around: { tx: number; ty: number }): Generator<void, Route | null, void> {
+  private *rejoinSearch(start: Float64Array, win: Float64Array, ticks: number, tubeTicks: number, goal: PathGoal, around: { tx: number; ty: number }, skip: Uint8Array | null = null): Generator<void, Route | null, void> {
     const opts = this.rejoinOptions(win, tubeTicks);
 
     yield* fieldOfGen(this.col, goal, opts.v ?? DEFAULT_SEARCH.v, opts.gores ?? DEFAULT_SEARCH.gores);
     const searcher = new PathSearcher(this.col, goal, opts, around);
 
-    searcher.setRejoin(routeOf([], win.subarray(0, (ticks + 1) * S)), 0, ticks, { px: this.o.rejoinPx, speed: this.o.rejoinSpeed });
+    searcher.setRejoin(routeOf([], win.subarray(0, (ticks + 1) * this.S), this.S), 0, ticks, { px: this.o.rejoinPx, speed: this.o.rejoinSpeed }, skip);
     const gen = searcher.searchGen(start, MACRO_ROOT, this.o.rejoinNodes);
     for (;;) {
       const r = gen.next();
@@ -1632,6 +2299,14 @@ export class GoresDriver {
     return aligned;
   }
 
+  private unmeetable(k: number): boolean {
+    const m = this.tapeMask;
+    if (m === null) return false;
+    const p = this.play;
+    if (p.head !== null && k < p.headTicks) return false;
+    return m[Math.max(0, Math.min(this.tapeEnd, p.storedFrom + k - p.headTicks))] === 1;
+  }
+
   private splice(route: Route, job: Job): Play | null {
     const old = this.play;
     const clamp = (i: number): number => Math.max(0, Math.min(this.tapeEnd, i));
@@ -1642,7 +2317,7 @@ export class GoresDriver {
 
       const gate = clamp(gates[Math.min(job.goalSection, gates.length - 1)] ?? this.tapeEnd);
       const roll = this.roll;
-      roll.loadFlat(0, route.states, route.ticks * S);
+      this.load(roll, route.states, route.ticks * this.S);
       const core = roll.coreOf(0) as CharacterCore;
       const frozen = roll.freezeTicksOf(0) > 0;
       const stored = (this.tape as Stitched).states;
@@ -1650,7 +2325,8 @@ export class GoresDriver {
       let best = Infinity;
       for (let i = Math.max(0, gate - GOAL_JOIN_TICKS); i <= Math.min(this.tapeEnd, gate + GOAL_JOIN_TICKS); i++) {
         if (!parity(i)) continue;
-        const dist = trackDist(stored, i * S, core, frozen);
+        if (this.tapeMask !== null && this.tapeMask[i] === 1) continue;
+        const dist = trackDist(stored, i * this.S, core, frozen);
         if (dist < best) {
           best = dist;
           at = i;
@@ -1661,20 +2337,20 @@ export class GoresDriver {
     }
     let j = job.base + route.rejoinAt;
     if (!parity(j)) j = j + 1 <= job.hi ? j + 1 : j - 1 >= job.base ? j - 1 : -1;
-    if (j < 0) return null;
+    if (j < 0 || this.unmeetable(j)) return null;
     if (old.head === null || j >= old.headTicks) {
       return { head: this.headOf(route.inputs, route.states), headTicks: route.ticks, storedFrom: clamp(old.storedFrom + j - old.headTicks) };
     }
     const keep = old.headTicks - j;
     const inputs = [...route.inputs, ...old.head.inputs.slice(j)];
-    const states = new Float64Array((route.ticks + keep + 1) * S);
-    states.set(route.states.subarray(0, (route.ticks + 1) * S), 0);
-    states.set(old.head.states.subarray((j + 1) * S, (old.headTicks + 1) * S), (route.ticks + 1) * S);
+    const states = new Float64Array((route.ticks + keep + 1) * this.S);
+    states.set(route.states.subarray(0, (route.ticks + 1) * this.S), 0);
+    states.set(old.head.states.subarray((j + 1) * this.S, (old.headTicks + 1) * this.S), (route.ticks + 1) * this.S);
     return { head: this.headOf(inputs, states), headTicks: route.ticks + keep, storedFrom: old.storedFrom };
   }
 }
 
-function sameState(a: Float64Array, b: Float64Array, i: number): boolean {
+function sameState(a: Float64Array, b: Float64Array, i: number, S: number): boolean {
   const o = i * S;
   return Math.abs(a[o + FLAT_POS_X] - b[o + FLAT_POS_X]) <= 0.5 && Math.abs(a[o + FLAT_POS_Y] - b[o + FLAT_POS_Y]) <= 0.5 && Math.abs(a[o + FLAT_VEL_X] - b[o + FLAT_VEL_X]) <= 0.5 && Math.abs(a[o + FLAT_VEL_Y] - b[o + FLAT_VEL_Y]) <= 0.5;
 }

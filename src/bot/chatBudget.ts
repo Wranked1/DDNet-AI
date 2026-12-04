@@ -7,7 +7,7 @@ export const CHAT_AUTO_LIMIT = 750;
 export function chatCost(text: string): number {
   const t = text.trim();
   if (!t.startsWith("/")) return CHAT_PENALTY;
-  return /^\/(?:w|whisper|c|converse)(?:\s|$)/i.test(t) ? CHAT_PENALTY : 0;
+  return /^\/(?:w|whisper|c|converse|lock|unlock|practice|swap|team0mode|join)(?:\s|$)/i.test(t) ? CHAT_PENALTY : 0;
 }
 
 export function mutedSeconds(serverLine: string): number | null {
@@ -32,6 +32,10 @@ export class ChatBudget {
     if (nowMs < this.heldUntilMs) return false;
     this.decay(nowMs);
     return this.score + cost <= (automatic ? CHAT_AUTO_LIMIT : CHAT_THRESHOLD);
+  }
+
+  held(nowMs: number): boolean {
+    return nowMs < this.heldUntilMs;
   }
 
   record(text: string, nowMs: number): void {

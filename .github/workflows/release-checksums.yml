@@ -4,12 +4,19 @@ on:
   release:
     types: [published]
 
+# Reading by default; only the upload job below may write, and only when the
+# release came without a checksum file.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   checksums:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      upload: ${{ steps.sums.outputs.upload }}
+      sums: ${{ steps.sums.outputs.sums }}
     steps:
       - name: Download release assets
         env:
@@ -19,8 +26,24 @@ jobs:
           mkdir -p release-assets
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release-assets
 
-      - name: Generate SHA-256 checksums
+      # tools/release.mjs uploads SHA256SUMS.txt with the release: it is checked
+      # here and left as it is (replacing it would take it away for a moment,
+      # and the installer refuses a release without it). A release made without
+      # one gets it from the job below.
+      - name: Check or generate SHA-256 checksums
+        id: sums
         run: |
+          if [ -f release-assets/SHA256SUMS.txt ]; then
+            cat release-assets/SHA256SUMS.txt
+            (cd release-assets && sha256sum --strict -c SHA256SUMS.txt)
+            listed="$(cut -c67- release-assets/SHA256SUMS.txt)"
+            find release-assets -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' |
+              while IFS= read -r file; do
+                grep -qxF -- "$file" <<< "$listed" || { echo "SHA256SUMS.txt has no line for $file"; exit 1; }
+              done
+            echo "upload=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           find release-assets -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\0' |
             sort -z |
             while IFS= read -r -d '' file; do
@@ -28,9 +51,23 @@ jobs:
             done > SHA256SUMS.txt
           test -s SHA256SUMS.txt
           cat SHA256SUMS.txt
+          echo "upload=true" >> "$GITHUB_OUTPUT"
+          echo "sums=$(base64 -w0 SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
 
+  upload:
+    needs: checksums
+    if: needs.checksums.outputs.upload == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
       - name: Upload checksum file
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          SUMS: ${{ needs.checksums.outputs.sums }}
+        run: |
+          printf '%s' "$SUMS" | base64 -d > SHA256SUMS.txt
+          test -s SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY"

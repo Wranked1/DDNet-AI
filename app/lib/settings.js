@@ -12,7 +12,7 @@ const BRAINS = ["planner", "bold", "scripted"];
 
 const LIMITS = { name: LOGIC.LIMITS.name, clan: LOGIC.LIMITS.clan, skin: LOGIC.LIMITS.skin, password: 64, server: 255, proxy: 300 };
 
-const SWITCH_KEYS = ["dummy", "lowCpu", "strong", "timing", "preinput", "humanlike", "edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "gores", "lan", "announce"];
+const SWITCH_KEYS = ["dummy", "lowCpu", "strong", "timing", "preinput", "humanlike", "edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "gores", "ddrace", "soloRace", "lan", "announce", "telemetry"];
 
 const DEFAULTS = {
 
@@ -126,7 +126,9 @@ function validateSetup(input) {
 
   if (src.strong !== undefined) value.strong = (src.strong === true || src.strong === "on") && value.lowCpu !== "on" ? "on" : "off";
 
-  for (const k of ["timing", "preinput", "humanlike", "edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "gores", "lan", "announce"]) if (src[k] !== undefined) value[k] = src[k] === true || src[k] === "on" ? "on" : "off";
+  for (const k of ["timing", "preinput", "humanlike", "edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "ddrace", "soloRace", "lan", "announce", "telemetry"]) if (src[k] !== undefined) value[k] = src[k] === true || src[k] === "on" ? "on" : "off";
+
+  if (src.gores !== undefined) value.goresMode = src.gores === true || src.gores === "on" ? "on" : "off";
   if (src.pathfind !== undefined) value.pathfind = ["on", "table", "off", "all"].includes(src.pathfind) ? src.pathfind : src.pathfind === true ? "on" : "off";
   if (Object.keys(errors).length > 0) return { ok: false, errors };
   return { ok: true, value };
@@ -142,7 +144,7 @@ function writeSettings(root, value) {
     else out[k] = DEFAULTS[k];
   }
   for (const [k, v] of Object.entries(cur)) if (!(k in out)) out[k] = v;
-  for (const k of [...SWITCH_KEYS, "dummyName", "dummyClan", "dummySkin", "pathfind", "proxy", "dummyProxy"]) if (value[k] !== undefined) out[k] = value[k];
+  for (const k of [...SWITCH_KEYS, "dummyName", "dummyClan", "dummySkin", "pathfind", "proxy", "dummyProxy", "goresMode"]) if (value[k] !== undefined) out[k] = value[k];
   const file = settingsPath(root);
   const tmp = file + ".tmp";
 
@@ -233,11 +235,18 @@ function publicSettings(settings) {
     hallRopeGate: s.hallRopeGate === true || (typeof s.hallRopeGate === "string" && ["on", "true", "yes", "1"].includes(s.hallRopeGate.trim().toLowerCase())),
     lagParity: s.lagParity === true || (typeof s.lagParity === "string" && ["on", "true", "yes", "1"].includes(s.lagParity.trim().toLowerCase())),
     inputClock: s.inputClock === true || (typeof s.inputClock === "string" && ["on", "true", "yes", "1"].includes(s.inputClock.trim().toLowerCase())),
-    gores: s.gores === true || (typeof s.gores === "string" && ["on", "true", "yes", "1"].includes(s.gores.trim().toLowerCase())),
+
+    gores: !(s.goresMode === false || (typeof s.goresMode === "string" && ["off", "false", "no", "0"].includes(s.goresMode.trim().toLowerCase()))),
+
+    ddrace: !(s.ddrace === false || s.ddrace === 0 || (typeof s.ddrace === "string" && ["off", "false", "no", "0"].includes(s.ddrace.trim().toLowerCase()))),
+
+    soloRace: !(s.soloRace === false || s.soloRace === 0 || (typeof s.soloRace === "string" && ["off", "false", "no", "0"].includes(s.soloRace.trim().toLowerCase()))),
 
     lan: s.lan === true || s.lan === 1 || (typeof s.lan === "string" && ["on", "true", "yes", "1"].includes(s.lan.trim().toLowerCase())),
 
     announce: !(s.announce === false || (typeof s.announce === "string" && ["off", "false", "no", "0"].includes(s.announce.trim().toLowerCase()))),
+
+    telemetry: !(s.telemetry === false || s.telemetry === 0 || (typeof s.telemetry === "string" && ["off", "false", "no", "0"].includes(s.telemetry.trim().toLowerCase()))),
   };
 }
 

@@ -16,6 +16,8 @@ const ALL_FAILS = 20;
 const ALL_WINDOW_MS = 600_000;
 const ALL_LOCK_MS = 600_000;
 
+const ALL_LOCK_MAX_MS = 24 * 3600_000;
+
 const ROTATE_AFTER = 50;
 const MAX_TRACKED_IPS = 1000;
 
@@ -47,12 +49,25 @@ export function lanWanted(v: unknown): boolean {
   return typeof v === "string" && ["on", "true", "yes", "1"].includes(v.trim().toLowerCase());
 }
 
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const CODE_LEN = 10;
+
 export function newLanCode(): string {
-  return String(randomInt(0, 1_000_000)).padStart(6, "0");
+  let out = "";
+  for (let i = 0; i < CODE_LEN; i++) out += CODE_ALPHABET[randomInt(0, CODE_ALPHABET.length)];
+  return out;
 }
 
 export function validLanCode(v: unknown): v is string {
-  return typeof v === "string" && /^\d{6}$/.test(v);
+  return typeof v === "string" && /^[A-HJ-NP-Z2-9]{10}$/.test(v);
+}
+
+export function formatLanCode(code: string): string {
+  return code.length === CODE_LEN ? `${code.slice(0, 4)}-${code.slice(4, 8)}-${code.slice(8)}` : code;
+}
+
+export function normalizeLanCode(v: string): string {
+  return v.replace(/[-\s]/g, "").toUpperCase();
 }
 
 export function lanHostOk(host: string | undefined, localAddress: string | undefined, port: number): boolean {
@@ -86,6 +101,7 @@ export class LanGate {
   private locks = new Map<string, number>();
   private allFails: number[] = [];
   private allLockedUntil = 0;
+  private allLockouts = 0;
   private totalFails = 0;
   private readonly now: () => number;
   private readonly onCode: (code: string) => void;
@@ -111,6 +127,7 @@ export class LanGate {
       this.locks.clear();
       this.allFails = [];
       this.allLockedUntil = 0;
+      this.allLockouts = 0;
       this.sessions.clear();
     }
     this.onCode(next);
@@ -158,12 +175,13 @@ export class LanGate {
       this.locks.delete(ip);
     }
     const a = Buffer.from(this.code, "utf8");
-    const b = Buffer.from(typeof submitted === "string" ? submitted.slice(0, 64) : "", "utf8");
+    const b = Buffer.from(typeof submitted === "string" ? normalizeLanCode(submitted.slice(0, 64)) : "", "utf8");
 
     const right = b.length === a.length && timingSafeEqual(a, b);
     if (right) {
       this.fails.delete(ip);
       this.totalFails = 0;
+      this.allLockouts = 0;
       const token = randomBytes(32).toString("hex");
       this.sessions.set(token, { born: now, ip, last: now });
       while (this.sessions.size > MAX_SESSIONS) {
@@ -191,9 +209,11 @@ export class LanGate {
     let globalLock = false;
     if (this.allFails.length >= ALL_FAILS) {
       globalLock = true;
-      this.allLockedUntil = now + ALL_LOCK_MS;
+      const lockMs = Math.min(ALL_LOCK_MS * 2 ** this.allLockouts, ALL_LOCK_MAX_MS);
+      this.allLockouts++;
+      this.allLockedUntil = now + lockMs;
       this.allFails = [];
-      retryAfter = Math.ceil(ALL_LOCK_MS / 1000);
+      retryAfter = Math.ceil(lockMs / 1000);
     }
     let rotated = false;
     if (++this.totalFails >= ROTATE_AFTER) {
@@ -247,17 +267,27 @@ export function langOfHeader(accept: string | undefined): Lang {
 
 const esc = (s: string): string => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
+export function waitText(t: (s: string, v?: Record<string, string | number>) => string, secs: number): string {
+  const s = Math.max(0, Math.ceil(secs));
+  if (s < 60) return t("{s} с", { s });
+  const mins = Math.ceil(s / 60);
+  if (mins < 60) return t("{m} мин", { m: mins });
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m === 0 ? t("{h} ч", { h }) : t("{h} ч {m} мин", { h, m });
+}
+
 export function loginPage(lang: Lang, state: "ask" | "wrong" | "locked", retryAfter = 0): string {
   const { t } = makeT(EN, lang);
   const note =
-    state === "wrong" ? t("Код не подошёл") : state === "locked" ? t("Слишком много попыток. Подожди {s} с и попробуй снова", { s: retryAfter }) : "";
+    state === "wrong" ? t("Код не подошёл") : state === "locked" ? t("Слишком много попыток. Подожди {time} или нажми «Новый код» на компьютере", { time: waitText(t, retryAfter) }) : "";
   return `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>DDNet AI</title><style>
 html,body{margin:0;min-height:100%;background:#12161c;color:#e8edf3;font:16px/1.4 system-ui,"Segoe UI",sans-serif}
 main{max-width:340px;margin:0 auto;padding:12vh 20px 20px}
 h1{font-size:22px;margin:0 0 6px}p{margin:0 0 18px;color:#9aa7b6}
 input,button{box-sizing:border-box;width:100%;font:inherit;border-radius:10px;border:1px solid #33404f;padding:14px;margin-bottom:12px}
-input{background:#1b222b;color:#fff;font-size:28px;letter-spacing:.3em;text-align:center}
+input{background:#1b222b;color:#fff;font-size:22px;letter-spacing:.15em;text-align:center;text-transform:uppercase}
 button{background:#3b82f6;border-color:#3b82f6;color:#fff;font-weight:600;min-height:48px}
 .err{color:#ff8a8a;margin-bottom:12px}
-</style></head><body><main><h1>DDNet AI</h1><p>${esc(t("Введи код, который показан на компьютере: Настройки, С телефона"))}</p>${note === "" ? "" : `<div class="err" role="alert">${esc(note)}</div>`}<form method="post" action="/lan/login" autocomplete="off"><input name="code" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" autofocus required aria-label="${esc(t("Код доступа"))}"><button type="submit">${esc(t("Войти"))}</button></form></main></body></html>`;
+</style></head><body><main><h1>DDNet AI</h1><p>${esc(t("Введи код, который показан на компьютере: Настройки, С телефона"))}</p>${note === "" ? "" : `<div class="err" role="alert">${esc(note)}</div>`}<form method="post" action="/lan/login" autocomplete="off"><input name="code" maxlength="24" autocapitalize="characters" autocorrect="off" spellcheck="false" autocomplete="off" autofocus required aria-label="${esc(t("Код доступа"))}"><button type="submit">${esc(t("Войти"))}</button></form></main></body></html>`;
 }

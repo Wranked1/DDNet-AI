@@ -37,7 +37,9 @@ document.documentElement.classList.remove("i18n-wait");
     tip.style.top = `${y}px`;
   };
   document.addEventListener("mouseover", (e) => {
-    const target = e.target instanceof Element ? e.target.closest("[title],[data-tip]") : null;
+
+    const n = e.composedPath()[0];
+    const target = n instanceof Element ? n.closest("[title],[data-tip]") : null;
     if (target && target.hasAttribute("title")) moveTitle(target);
     if (target === cur) return;
     hide();
@@ -90,6 +92,7 @@ let state = null;
 let settings = null;
 let configured = true;
 let prefsCache = null;
+let telemetry = null;
 let draft = {};
 let tab = "home";
 let frameKey = "";
@@ -340,7 +343,10 @@ function showTab(name) {
   if (state && state.screen === "noroot") $("#view-noroot").hidden = false;
   for (const b of document.querySelectorAll("#tabs .tab")) b.classList.toggle("on", b.dataset.tab === name);
   document.body.classList.toggle("on-play", name === "play");
-  if (name === "home") void refreshHome();
+  if (name === "home") {
+    void refreshHome();
+    void loadAd();
+  }
   if (name === "home" || name === "servers") pingSoon();
   if (name === "servers") {
     void loadServers(false);
@@ -946,7 +952,9 @@ async function change(patch, opts = {}) {
 
 function report(res) {
   const kinds = Object.values(res.kinds || {});
-  if (kinds.includes("restart")) toast({ text: t("Применится при следующем запуске"), kind: "info" });
+
+  const playing = state !== null && state.botState === "running";
+  if (kinds.includes("restart")) toast({ text: t("Применится при следующем запуске"), kind: "info", action: playing ? { label: t("Перезапустить сейчас"), run: () => api.bot.restart() } : null });
   for (const r of res.replies || []) {
     if (r.state === "wait") toast({ text: t("применится через {n} с", { n: r.seconds }), kind: "info" });
     else if (r.state === "error") toast({ text: tr(r.text || t("не вышло")), kind: "error" });
@@ -1243,6 +1251,154 @@ function richLine(line, lead) {
   li.append(span);
   return li;
 }
+
+const adBox = $("#ad-banner");
+const adBody = $("#ad-body");
+const adRoot = adBody.attachShadow({ mode: "open" });
+const adBase = el("link");
+adBase.rel = "stylesheet";
+adBase.href = "adcard.css";
+adBase.addEventListener("load", () => adBody.classList.add("ready"));
+const adTheme = el("div", "theme light");
+adRoot.append(adBase, adTheme);
+let adSheet = null;
+try {
+  adSheet = new CSSStyleSheet();
+  adRoot.adoptedStyleSheets = [adSheet];
+} catch {
+  adSheet = null;
+}
+
+function syncAdTheme() {
+  const dark = document.documentElement.dataset.theme === "dark";
+  adTheme.classList.toggle("dark", dark);
+  adTheme.classList.toggle("light", !dark);
+}
+syncAdTheme();
+new MutationObserver(syncAdTheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+
+function adLink(cls, href, text) {
+  const a = el("a", cls, text);
+  a.href = href;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  a.title = new URL(href).host;
+
+  a.addEventListener("click", () => void api.telemetry.ad("click", false).catch(() => {}));
+  return a;
+}
+
+function adCard(v) {
+  const card = el("div", `card layout-${v.layout}${v.accent ? ` acc-${v.accent}` : ""}`);
+  const title = adLink("title", v.link, v.title);
+  const sub = v.sub ? el("div", "sub", v.sub) : null;
+  let pic = null;
+  if (v.image && (v.layout === "banner" || v.layout === "promo")) {
+    pic = adLink("pic", v.link);
+    const img = el("img");
+    img.alt = "";
+    img.src = v.image;
+    pic.append(img);
+  }
+  const lines = el("ul", "lines");
+  for (const l of v.lines) {
+    const li = el("li", "line");
+    if (v.layout === "list") {
+      const ic = el("span", "icon");
+      ic.append(icon(l.icon || "check"));
+      li.append(ic);
+    } else if (v.layout === "promo") {
+      li.append(icon("check"));
+    }
+    li.append(el("span", "", l.text));
+    lines.append(li);
+  }
+  const btns = el("div", "btns");
+  const list = v.buttons.length > 0 ? v.buttons : [{ text: t("Подробнее"), link: v.link, style: "primary" }];
+  for (const b of list) {
+    const a = adLink(`btn ${b.style}`, b.link);
+
+    a.append(el("span", "", b.text), icon(b.style !== "primary" ? "external-link" : "arrow-right"));
+    btns.append(a);
+  }
+  const linesEl = v.lines.length > 0 ? lines : null;
+  if (v.layout === "promo") {
+    const head = el("div", "head");
+    if (v.badge) head.append(el("span", "badge", v.badge));
+    const ht = el("div");
+    ht.append(...[title, sub].filter((x) => x !== null));
+    head.append(ht);
+    let deal = null;
+    if (v.price || v.promo) {
+      deal = el("div", "deal");
+      if (v.price) deal.append(el("span", "price", v.price));
+      if (v.promo) {
+        const p = el("button", "promo");
+        p.type = "button";
+        p.title = t("Скопировать промокод");
+        p.append(el("span", "promo-k", t("промокод")), el("b", "", v.promo), icon("copy"));
+
+        p.addEventListener("click", () => {
+          void api.telemetry.ad("promo", false).catch(() => {});
+          api.copy(v.promo).then(
+            () => toast({ text: t("Промокод {code} скопирован", { code: v.promo }), kind: "ok" }),
+            () => {},
+          );
+        });
+        deal.append(p);
+      }
+    }
+    card.append(...[pic, head, deal, linesEl, btns].filter((x) => x !== null));
+  } else if (v.layout === "banner") {
+    card.append(...[pic, title, sub, linesEl, btns].filter((x) => x !== null));
+  } else {
+    card.append(...[title, sub, linesEl, btns].filter((x) => x !== null));
+  }
+  return card;
+}
+
+let adSeq = 0;
+async function loadAd(again = false) {
+  const mine = ++adSeq;
+  let view = null;
+  try {
+    view = LOGIC.adView(await api.ad.get());
+  } catch {
+    view = null;
+  }
+
+  if (mine !== adSeq) return;
+  adBox.hidden = view !== null && view.hidden === true;
+  const ad = view !== null && view.hidden !== true ? view : null;
+  adBox.classList.toggle("own", ad === null);
+  for (const a of LOGIC.AD_ACCENTS) adBox.classList.toggle(`acc-${a}`, ad !== null && ad.layout === "promo" && ad.accent === a);
+  $("#ad-own").hidden = ad !== null;
+  adBody.hidden = ad === null;
+  $("#ad-tg").hidden = ad === null;
+  $("#ad-who").textContent = ad === null ? "" : [ad.advertiser, ad.erid ? `erid ${ad.erid}` : ""].filter((x) => x !== "").map((x) => ` \u00b7 ${x}`).join("");
+  adTheme.replaceChildren(...(ad === null ? [] : [adCard(ad)]));
+  if (adSheet !== null) {
+    try {
+      adSheet.replaceSync(ad === null ? "" : ad.css);
+    } catch {
+      adSheet.replaceSync("");
+    }
+  }
+
+  if (!again && !adBox.hidden && tab === "home" && document.visibilityState === "visible") void api.telemetry.ad("shown", ad === null).catch(() => {});
+
+  if (!again && view !== null && view.imagePending) {
+    setTimeout(() => {
+      if (mine === adSeq) void loadAd(true);
+    }, 3000);
+  }
+}
+
+setInterval(() => {
+  if (tab === "home" && document.visibilityState === "visible") void loadAd();
+}, 30 * 60_000);
+
+for (const a of document.querySelectorAll("#ad-own a, #ad-tg")) a.addEventListener("click", () => void api.telemetry.ad("click", true).catch(() => {}));
 
 async function loadNews() {
   try {
@@ -1686,6 +1842,43 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#support-modal").hidden && $("#confirm-quit").hidden) closeSupport();
 });
 
+async function loadTelemetry() {
+  try {
+    telemetry = await api.telemetry.get();
+  } catch {
+    telemetry = null;
+  }
+  renderTelemetry();
+}
+function renderTelemetry() {
+  const tel = telemetry;
+  $("#st-tel-id").textContent = tel !== null && tel.id ? tel.id : t("появится после первой отправки");
+  $("#st-tel-newid").disabled = tel === null || !tel.on || !tel.id;
+  $("#f-telemetry").disabled = tel !== null && tel.forced !== null;
+  $("#st-tel-sub").textContent =
+    tel !== null && tel.forced !== null
+      ? tel.forced === "flag"
+        ? t("Выключено флагом --no-telemetry")
+        : tel.forced === "env"
+          ? t("Выключено переменной DDNET_AI_TELEMETRY")
+          : t("Выключено: окно запущено без сети")
+      : t("Включено по умолчанию.");
+}
+$("#f-telemetry").addEventListener("click", async () => {
+  if (!settings || (telemetry !== null && telemetry.forced !== null)) return;
+  await change({ telemetry: !settings.telemetry });
+  await loadTelemetry();
+});
+$("#st-tel-newid").addEventListener("click", async () => {
+  try {
+    telemetry = await api.telemetry.newId();
+    toast({ text: t("Новый ID установки: старый больше нигде не хранится"), kind: "ok" });
+  } catch (err) {
+    toast({ text: ipcText(err.message), kind: "error" });
+  }
+  renderTelemetry();
+});
+
 async function reloadSettings() {
   const data = await api.setup.get();
   configured = data.configured;
@@ -1700,6 +1893,12 @@ async function loadSettingsView() {
   prefsCache = { ...(prefsCache || {}), ...prefs };
   updateSettingsFields();
   renderAbout(state);
+  try {
+    telemetry = await api.telemetry.get();
+  } catch {
+
+  }
+  renderTelemetry();
 }
 
 function bytesField(input, countEl, limit) {
@@ -1836,11 +2035,19 @@ $("#f-announce").addEventListener("click", () => {
   if (settings) void change({ announce: !settings.announce });
 });
 
-for (const key of ["edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "gores"]) {
+$("#f-gores").addEventListener("click", () => {
+  if (settings) void change({ gores: !settings.gores });
+});
+
+for (const key of ["edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "ddrace"]) {
   $(`#f-${key}`).addEventListener("click", () => {
     if (settings) void change({ [key]: !settings[key] });
   });
 }
+
+$("#f-soloRace").addEventListener("click", () => {
+  if (settings) void change({ soloRace: !settings.soloRace });
+});
 
 for (const b of document.querySelectorAll("#f-pfmode button")) {
   b.addEventListener("click", () => {
@@ -1941,7 +2148,10 @@ function updateSettingsFields() {
   setSwitch("f-timing", settings.timing === true);
   setSwitch("f-lan", settings.lan === true);
   setSwitch("f-announce", settings.announce === true);
-  for (const key of ["edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "gores"]) setSwitch(`f-${key}`, settings[key] === true);
+  setSwitch("f-telemetry", settings.telemetry === true && !(telemetry !== null && telemetry.forced !== null));
+  setSwitch("f-gores", settings.gores === true);
+  for (const key of ["edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "ddrace"]) setSwitch(`f-${key}`, settings[key] === true);
+  setSwitch("f-soloRace", settings.soloRace === true);
   for (const b of document.querySelectorAll("#f-pfmode button")) b.classList.toggle("on", b.dataset.v === (settings.pathfind || "on"));
   for (const r of document.querySelectorAll("input[name=brain]")) r.checked = r.value === settings.brain;
   if (!prefsCache) return;
@@ -2141,14 +2351,28 @@ function appendLog(l) {
 }
 
 let progressToast = null;
-function toast({ text, kind = "info" }) {
+
+function toast({ text, kind = "info", action = null }) {
   const box = el("div", `toast ${kind}`);
   box.append(icon(kind === "ok" ? "check" : kind === "error" || kind === "warn" ? "circle-alert" : "bell"), el("span", "", text));
-  $("#toasts").append(box);
-  setTimeout(() => {
+  const close = () => {
     box.classList.add("out");
     setTimeout(() => box.remove(), 300);
-  }, kind === "error" ? 7000 : 3800);
+  };
+  if (action !== null && typeof action === "object" && typeof action.run === "function") {
+    const b = el("button", "tact", action.label);
+    b.type = "button";
+    b.addEventListener("click", () => {
+      b.disabled = true;
+      close();
+      Promise.resolve()
+        .then(() => action.run())
+        .catch((err) => toast({ text: ipcText(err && err.message ? err.message : String(err)), kind: "error" }));
+    });
+    box.append(b);
+  }
+  $("#toasts").append(box);
+  setTimeout(close, kind === "error" ? 7000 : action !== null ? 9000 : 3800);
 }
 
 function progress({ done, total }) {
@@ -2194,9 +2418,12 @@ api.on("progress", progress);
   render(state ?? s);
   const newsLoaded = loadNews();
   void refreshHome();
+  void loadAd();
   renderTail();
   showHint();
-  if (await api.support.take().catch(() => false)) openSupport();
+  void loadTelemetry();
+  const supportDue = await api.support.take().catch(() => false);
+  if (supportDue) openSupport();
   await newsLoaded;
   void openNewsAfterUpdate();
 

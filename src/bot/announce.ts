@@ -2,10 +2,18 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { writeJsonAtomic } from "./atomicWrite.ts";
 
-export const ANNOUNCE_EVERY_TICKS = 9000;
+export const ANNOUNCE_EVERY_TICKS = 3000;
+
+export const ANNOUNCE_HOLD_MS = 180_000;
 
 export const ANNOUNCE_FIRST_TICKS = 3000;
 export const ANNOUNCE_TEXT = "Hi, I'm a bot (ddnet-ai). Free download: t.me/aiddnet or github.com/Wranked1/DDNet-AI";
+
+export const ANNOUNCE_PUBLIC_TEXT = "I'm a bot (ddnet-ai). Free download: t.me/aiddnet or github.com/Wranked1/DDNet-AI";
+
+export const ANNOUNCE_PUBLIC_EVERY_MS = 3 * 60_000;
+export const ANNOUNCE_PUBLIC_PAUSE_MS = 10 * 60_000;
+export const ANNOUNCE_COMPLAINT = /(?<![\p{L}\p{N}_])(?:stop|spam|стоп|спам|хватит)(?![\p{L}\p{N}_])/iu;
 
 export const ANNOUNCE_RETRY_TICKS = 50;
 
@@ -29,6 +37,11 @@ function quoted(name: string): string {
   return `"${name.replace(/["\\]/g, "\\$&")}"`;
 }
 
+export function whisperTarget(name: string): string | null {
+  if (name.trim() === "" || /[\u0000-\u001f\u007f-\u009f]/.test(name)) return null;
+  return /^[\p{L}\p{N}_.\-[\]]+$/u.test(name) ? name : quoted(name);
+}
+
 function capped(set: Set<string>, max: number): void {
   while (set.size > max) {
     const oldest = set.values().next();
@@ -48,6 +61,8 @@ export class Announcer {
   private checkAt = -Infinity;
   private lastTick = -Infinity;
   private last: { name: string; tick: number } | null = null;
+
+  poolEmpty = false;
 
   constructor(opts: AnnounceOptions = {}) {
     this.ownName = (opts.ownName ?? "").trim().toLowerCase();
@@ -76,6 +91,7 @@ export class Announcer {
     if (this.nextAt === null || tick < this.nextAt || tick < this.checkAt) return null;
     this.checkAt = tick + ANNOUNCE_RETRY_TICKS;
     const pool = players.filter((p) => this.allowed(p, ownId));
+    this.poolEmpty = pool.length === 0;
     if (pool.length === 0) return null;
     const pick = pool[Math.min(pool.length - 1, Math.max(0, Math.floor(rnd() * pool.length)))];
     const name = pick.name.trim();
@@ -101,10 +117,22 @@ export class Announcer {
   }
 
   joined(tick: number): void {
+
+    this.poolEmpty = false;
     this.nextAt = tick + ANNOUNCE_FIRST_TICKS;
     this.checkAt = -Infinity;
     this.lastTick = tick;
     this.last = null;
+  }
+
+  humans(players: readonly AnnouncePlayer[], ownId: number): number {
+    return players.filter((p) => {
+      if (p.id === ownId) return false;
+      const low = (typeof p.name === "string" ? p.name.trim() : "").toLowerCase();
+      if (low === "" || low === this.ownName || low === this.dummyName) return false;
+      const clan = typeof p.clan === "string" ? p.clan.toLowerCase() : "";
+      return !BOTLIKE.some((w) => low.includes(w) || clan.includes(w));
+    }).length;
   }
 
   private allowed(p: AnnouncePlayer, ownId: number): boolean {

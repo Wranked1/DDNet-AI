@@ -143,6 +143,7 @@ In scope is the **latest release** published at https://github.com/Wranked1/DDNe
 - **Proxy support** (SOCKS5): how the bot handles the proxy and its replies (for example a crash or a file written from a proxy's reply). The proxy lets several bots join from different addresses. It is not an anonymity feature (see Out of scope).
 - **Files the bot reads and writes**: settings, routes, memory, clips, logs (path traversal, writing outside its own folder, unsafe parsing).
 - **The launchers and release archives**: `DDNet AI.exe`, `DDNet AI.sh`, `run.sh`, `ddnet-ai.zip`, `ddnet-ai-linux.tar.gz`, `SHA256SUMS.txt`.
+- **The Windows installer** (`DDNet-AI-Installer.exe`): how it finds, downloads, checks and lays out a release (a file written outside its install folder, a release it should have refused), and what it loads from the folder it is run from.
 
 ## Out of scope
 

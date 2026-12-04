@@ -56,7 +56,7 @@ export function syncPlanningWorldLegacy(
   lag: number,
 ): void {
 
-  const old = (t: TeeState): TeeState => ({ ...t, hookTick: undefined, jumpedTotal: undefined, reloadTicks: undefined, frozenFor: undefined, jumps: undefined, ddnetFlags: undefined, sinceAttack: undefined });
+  const old = (t: TeeState): TeeState => ({ ...t, hookTick: undefined, jumpedTotal: undefined, reloadTicks: undefined, frozenFor: undefined, ninjaFor: undefined, jumps: undefined, ddnetFlags: undefined, sinceAttack: undefined });
   sim.applyTeeState(ownId, old(self));
   sim.applyTeeState(targetId, old(target));
 

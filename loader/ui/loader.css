@@ -1,0 +1,60 @@
+/* The loader's page on top of the window's own shell.css (shared/ui/shell.css):
+   the same colour tokens in both themes, the fonts, the title bar, the card
+   rows of Settings, the switch, the buttons and the green PLAY button. Here
+   only what the one-window installer adds: its column, the release card,
+   the progress bar and the footer line. */
+
+/* Dragging is Tauri's data-tauri-drag-region on the title bar; Electron's
+   app-region from shell.css has no meaning here. */
+#titlebar,#titlebar *{-webkit-app-region:no-drag}
+.tb-sub{font-size:12.5px;color:var(--faint);margin-right:6px;white-space:nowrap}
+button.tb-link{border:0;background:transparent;padding:0;cursor:pointer}
+
+.ld{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:14px;padding:18px 24px 8px}
+
+.ld-hero{display:flex;align-items:center;gap:16px;flex:none}
+.ld-tee{width:64px;height:64px;flex:none}
+.ld-tee.bob{animation:bob 2.2s ease-in-out infinite}
+@media (prefers-reduced-motion:reduce){.ld-tee.bob{animation:none}}
+.ld-hero-t{min-width:0}
+.ld-hero .title{margin:0}
+.ld-sub{margin:5px 0 0;color:var(--mut);font-size:13.5px;line-height:1.45}
+
+.ld-card{padding:2px 18px;flex:none}
+.ld-card .srow{grid-template-columns:92px minmax(0,1fr);gap:10px;padding:10px 0;min-height:46px}
+.ld-card .srow.top>.k{padding-top:1px}
+.ld-ver{display:flex;align-items:baseline;gap:10px;min-width:0}
+.ld-ver b{font-weight:600;font-size:13.5px;flex:none}
+.ld-meta{color:var(--faint);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.ld-notes{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:var(--mut);font-size:13px;line-height:1.45;user-select:text}
+.ld-dir{display:flex;align-items:center;gap:10px;min-width:0}
+.ld-dir .mono{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;user-select:text}
+.ld-dir .btn{height:30px;padding:0 11px;font-size:13px;flex:none}
+.ld-swrow{display:flex;align-items:center;gap:12px;min-width:0}
+.ld-swtext{display:flex;flex-direction:column;min-width:0}
+.ld-card .srow .ld-swtext small{margin-top:0;font-size:12px}
+
+.ld-prog{display:flex;flex-direction:column;gap:7px;flex:none}
+.ld-bar{position:relative;height:8px;border-radius:99px;background:var(--rule);overflow:hidden}
+.ld-bar i{display:block;height:100%;width:0;border-radius:99px;background:var(--go);transition:width .2s ease}
+.ld-bar.idle{visibility:hidden}
+.ld-bar.ind i{position:absolute;top:0;left:-34%;width:34%;animation:ld-ind 1.15s ease-in-out infinite}
+@keyframes ld-ind{to{left:100%}}
+@media (prefers-reduced-motion:reduce){.ld-bar i{transition:none}.ld-bar.ind i{animation:none;left:0;width:100%;opacity:.45}}
+.ld-stat{display:flex;justify-content:space-between;align-items:baseline;gap:12px;min-height:19px;font-size:12.5px;color:var(--mut)}
+.ld-stat>span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ld-stat .mono{flex:none;font-size:12.5px;color:var(--faint);white-space:nowrap}
+
+.ld-err{margin:0;max-width:none;font-size:13px;line-height:1.45;flex:none}
+.ld .play{flex:none}
+.ld .play-note{flex:none}
+
+/* The line naming the original (NOTICE): it wraps rather than lose a link. */
+.ld-foot{flex:none;padding:2px 24px 9px;font-size:12px;line-height:1.5;color:var(--faint)}
+.ld-link{border:0;background:none;padding:0;font:inherit;color:inherit;cursor:pointer;white-space:nowrap}
+.ld-link:hover{color:var(--ink);text-decoration:underline}
+
+.ld-confirm-s{margin:-8px 0 18px;color:var(--mut);font-size:13px;line-height:1.45}
+
+/* The one icon the window's set has no file for (Lucide "download", ISC). */
+.ic.ic-download{-webkit-mask-image:url(icons/download.svg);mask-image:url(icons/download.svg)}

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app's own texts in Russian (see values/strings.xml). -->
+<resources>
+    <string name="app_name">DDNet AI</string>
+    <string name="lang" translatable="false">ru</string>
+    <string name="note_playing">Бот играет. Нажми, чтобы открыть его страницу.</string>
+    <string name="note_stop">Остановить</string>
+    <string name="note_online">Бот в игре: %1$s</string>
+    <string name="note_connecting">Бот подключается: %1$s</string>
+    <string name="note_out">Бот не в игре: %1$s</string>
+    <string name="note_no_link">Нет связи с сервером, бот подключается заново</string>
+    <string name="note_again">Бот остановился и запускается снова</string>
+    <string name="wait_starting">Бот запускается…</string>
+    <string name="wait_unpacking">Первый запуск: распаковываю файлы бота. Это занимает до минуты.</string>
+    <string name="wait_about">Бот играет и когда ты вышел из приложения или выключил экран. Останавливает его уведомление.</string>
+    <string name="wait_stopped">Бот остановлен. Нажми здесь, чтобы запустить его снова.</string>
+    <string name="wait_ended">Бот завершил работу. Нажми здесь, чтобы запустить его снова.</string>
+    <string name="wait_port">Порт страницы бота (7777) занят другим приложением, поэтому страница не открыта. Закрой то приложение и запусти бота заново: «Остановить» в уведомлении, потом сюда.</string>
+    <string name="wait_log">Бот ещё не ответил. Конец его журнала:</string>
+    <string name="hint_kills">Android закрывал приложение в фоне, и бот останавливался (всего: %1$d). Чтобы бот играл с выключенным экраном, сними с приложения ограничение батареи. Нажми здесь: откроются настройки приложения, там «Батарея» и «Без ограничений».</string>
+    <string name="tile_on">играет</string>
+    <string name="tile_off">остановлен</string>
+</resources>

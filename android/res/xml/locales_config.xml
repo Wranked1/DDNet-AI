@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The languages the app has (res/values, res/values-ru): Android 13 and newer offer them under "App languages" in the
+     phone's settings, so the app and the bot's page can be in another language than the phone. -->
+<locale-config xmlns:android="http://schemas.android.com/apk/res/android">
+    <locale android:name="en" />
+    <locale android:name="ru" />
+</locale-config>

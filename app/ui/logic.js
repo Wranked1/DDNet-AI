@@ -1,8 +1,10 @@
 (function (root, factory) {
-  const api = factory();
-  if (typeof module === "object" && module.exports) module.exports = api;
+
+  const node = typeof module === "object" && module.exports;
+  const api = factory(node ? require("./adcard.js") : root.ADCARD);
+  if (node) module.exports = api;
   else root.LOGIC = api;
-})(typeof self !== "undefined" ? self : this, function () {
+})(typeof self !== "undefined" ? self : this, function (ADCARD) {
   "use strict";
 
   const LIMITS = { name: 15, clan: 11, skin: 23 };
@@ -108,7 +110,7 @@
   ];
   const SWITCH_KEYS = SWITCHES.map((s) => s.key);
 
-  const SETTING_SWITCH_KEYS = ["dummy", "lowCpu", "strong", "timing", "preinput", "humanlike", "edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "gores", "lan", "announce"];
+  const SETTING_SWITCH_KEYS = ["dummy", "lowCpu", "strong", "timing", "preinput", "humanlike", "edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "gores", "ddrace", "soloRace", "lan", "announce", "telemetry"];
 
   function liveLine(key, value, who) {
     const dummy = who === "dummy";
@@ -116,7 +118,7 @@
 
     if (key === "pathfind" && !dummy && typeof value === "string") return `!pathfind ${["on", "table", "off", "all"].includes(value) ? value : "on"}`;
 
-    const testCmd = { edgeSkip: "edgeskip", keepSide: "keepside", hallRopeGate: "hallgate", lagParity: "lagparity", inputClock: "inputclock", gores: "gores", announce: "announce" }[key];
+    const testCmd = { edgeSkip: "edgeskip", keepSide: "keepside", hallRopeGate: "hallgate", lagParity: "lagparity", inputClock: "inputclock", gores: "gores", ddrace: "ddrace", soloRace: "solorace", announce: "announce", telemetry: "telemetry" }[key];
     if (testCmd !== undefined && !dummy) return `!${testCmd} ${value ? "on" : "off"}`;
     if (!dummy) {
       const sw = SWITCHES.find((x) => x.key === key);
@@ -147,7 +149,13 @@
       case "lagParity":
       case "inputClock":
       case "gores":
+
+      case "ddrace":
+
+      case "soloRace":
       case "announce":
+
+      case "telemetry":
         return "live";
 
       case "name":
@@ -216,7 +224,8 @@
     name: "profile", clan: "profile", skin: "profile", dummyName: "profile", dummyClan: "profile", dummySkin: "profile",
     server: "server", password: "server", proxy: "server", dummyProxy: "server",
     autostart: "launch", autostartSeconds: "launch",
-    timing: "bot", edgeSkip: "bot", keepSide: "bot", hallRopeGate: "bot", lagParity: "bot", inputClock: "bot", gores: "bot", announce: "bot", lan: "bot", brain: "bot", showTestBrains: "bot", pathfind: "bot", preinput: "bot", humanlike: "bot", dummy: "bot", lowCpu: "bot", strong: "bot",
+    timing: "bot", edgeSkip: "bot", keepSide: "bot", hallRopeGate: "bot", lagParity: "bot", inputClock: "bot", gores: "bot", ddrace: "bot", soloRace: "bot", announce: "bot", lan: "bot", brain: "bot", showTestBrains: "bot", pathfind: "bot", preinput: "bot", humanlike: "bot", dummy: "bot", lowCpu: "bot", strong: "bot",
+    telemetry: "about", telemetryId: "about",
     theme: "window", lang: "window", onTop: "window", hotkey: "window", notifications: "window", closeToTray: "window", gpu: "window", openAtLogin: "window",
     restart: "bot", openInBrowser: "bot",
     support: "support", archive: "about", clips: "about", project: "about", shortcut: "about",
@@ -294,7 +303,57 @@
     return Number.isFinite(ms) && ms > 0 ? String(Math.round(ms)) : "\u2014";
   }
 
+  function adView(ad) {
+    if (ad === null || typeof ad !== "object") return null;
+    if (ad.hidden === true) return { hidden: true };
+    const str = (v, n) => (typeof v === "string" ? v.slice(0, n) : "");
+    const title = str(ad.title, 80);
+    if (title.trim() === "") return null;
+    let link = "";
+    try {
+      const u = new URL(ad.link);
+      if (u.protocol !== "https:") return null;
+      link = u.toString();
+    } catch {
+      return null;
+    }
+    const advertiser = str(ad.advertiser, 60);
+    const erid = typeof ad.erid === "string" && /^[A-Za-z0-9]{1,40}$/.test(ad.erid) ? ad.erid : "";
+    const image = typeof ad.image === "string" && /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/.test(ad.image) ? ad.image : "";
+    const L = ADCARD.LIMITS;
+    const layout = ADCARD.LAYOUTS.includes(ad.layout) ? ad.layout : ADCARD.DEFAULT_LAYOUT;
+    const lines = (Array.isArray(ad.lines) ? ad.lines : [])
+      .slice(0, L.lines)
+      .map((l) => ({ text: l !== null && typeof l === "object" ? str(l.text, L.line) : "", icon: l !== null && typeof l === "object" && ADCARD.ICONS.includes(l.icon) ? l.icon : "" }))
+      .filter((l) => l.text.trim() !== "");
+
+    const buttons = [];
+    for (const b of (Array.isArray(ad.buttons) ? ad.buttons : []).slice(0, L.buttons)) {
+      if (b === null || typeof b !== "object") return null;
+      const text = str(b.text, L.button);
+      let href = "";
+      try {
+        const u = new URL(b.link);
+        if (u.protocol !== "https:") return null;
+        href = u.toString();
+      } catch {
+        return null;
+      }
+      if (text.trim() === "") return null;
+      buttons.push({ text, link: href, style: b.style === "primary" && !buttons.some((x) => x.style === "primary") ? "primary" : "secondary" });
+    }
+    if (buttons.length > 0 && !buttons.some((b) => b.style === "primary")) buttons[0].style = "primary";
+    const promo = typeof ad.promo === "string" && new RegExp(`^[A-Za-z0-9_-]{1,${L.promo}}$`).test(ad.promo) ? ad.promo : "";
+    const accent = ADCARD.ACCENTS.includes(ad.accent) ? ad.accent : "";
+    const checked = typeof ad.css === "string" && ad.css !== "" ? ADCARD.sanitizeCss(ad.css) : { css: "" };
+    return {
+      title, sub: str(ad.sub, 120), link, image, advertiser, erid, imagePending: ad.imagePending === true,
+      layout, lines, buttons, price: str(ad.price, L.price), badge: str(ad.badge, L.badge), promo, accent, css: checked.css === undefined ? "" : checked.css,
+    };
+  }
+
   return {
+    adView, AD_ACCENTS: ADCARD.ACCENTS,
     pingAllowed, pingWanted, pingOnScreen, pingClass, pingText,
     ddKey, ddPlace, ddFilter,
     LIMITS, byteLength, clampBytes, dummyNick, isSkinName, checkNick, checkClan, checkSkin, THEMES, resolveTheme,

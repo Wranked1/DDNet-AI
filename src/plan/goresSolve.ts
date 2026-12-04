@@ -1,6 +1,6 @@
 import type { Collision } from "../core/collision.ts";
-import { FLAT_FREEZE_LEFT, FLAT_POS_X, FLAT_POS_Y, FLAT_STRIDE, FLAT_VEL_X } from "../core/world.ts";
-import { MACRO_ROOT, PathSearcher, goalReached, particleStarts } from "./pathfind.ts";
+import { FLAT_FREEZE_LEFT, FLAT_POS_X, FLAT_POS_Y, FLAT_VEL_X, FLAT_VEL_Y } from "../core/world.ts";
+import { ARM_FLAG, FIRE_FLAG, MACRO_ROOT, PathSearcher, fieldZeroAt, fireHeldAt, frozenPassOn, goalReached, particleStarts } from "./pathfind.ts";
 import type { PathGoal, PathSearchOpts, Route } from "./pathfind.ts";
 import { sectionGoal } from "./goresCourse.ts";
 import type { Course, Section } from "./goresCourse.ts";
@@ -24,6 +24,8 @@ export type Solved = {
   ms: number;
 
   searcher: PathSearcher | null;
+
+  whole?: { codes: number[]; edgeTicks: number[] };
 };
 
 export function cutRoute(route: Route, t: number): Route {
@@ -36,17 +38,47 @@ export function cutRoute(route: Route, t: number): Route {
     at += route.edgeTicks[e];
   }
   let freezes = 0;
-  for (let i = 1; i <= t; i++) if (route.states[i * FLAT_STRIDE + FLAT_FREEZE_LEFT] > 0 && route.states[(i - 1) * FLAT_STRIDE + FLAT_FREEZE_LEFT] <= 0) freezes++;
-  return { ...route, ticks: t, codes, edgeTicks, inputs: route.inputs.slice(0, t), states: route.states.slice(0, (t + 1) * FLAT_STRIDE), freezes };
+  const S = route.stride;
+  for (let i = 1; i <= t; i++) if (route.states[i * S + FLAT_FREEZE_LEFT] > 0 && route.states[(i - 1) * S + FLAT_FREEZE_LEFT] <= 0) freezes++;
+  return { ...route, ticks: t, codes, edgeTicks, inputs: route.inputs.slice(0, t), states: route.states.slice(0, (t + 1) * S), freezes };
 }
 
-export function firstCrossing(col: Collision, goal: PathGoal, route: Route): number {
+export function firstCrossing(col: Collision, goal: PathGoal, route: Route, live: Uint8Array | null = null): number {
   const st = route.states;
+  const S = route.stride;
+  const busy = shotTicks(route);
+  const fp = frozenPassOn();
+  let passed = false;
   for (let t = 1; t <= route.ticks; t++) {
-    const o = t * FLAT_STRIDE;
-    if (goalReached(col, goal, st[o + FLAT_POS_X], st[o + FLAT_POS_Y], st[o + FLAT_VEL_X], st[o + FLAT_FREEZE_LEFT] > 0)) return t;
+    const o = t * S;
+    const frozen = st[o + FLAT_FREEZE_LEFT] > 0;
+    if (fp && frozen && !passed && goalReached(col, goal, st[o + FLAT_POS_X], st[o + FLAT_POS_Y], st[o + FLAT_VEL_X], false, st[o + FLAT_VEL_Y])) passed = true;
+
+    if (busy !== null && busy[t] === 1) continue;
+    if (live !== null && live[t] === 1) continue;
+    if (goalReached(col, goal, st[o + FLAT_POS_X], st[o + FLAT_POS_Y], st[o + FLAT_VEL_X], frozen, st[o + FLAT_VEL_Y])) return t;
+    if (passed && !frozen) {
+      if (fieldZeroAt(col, goal, st[o + FLAT_POS_X], st[o + FLAT_POS_Y])) return t;
+      passed = false;
+    }
   }
   return -1;
+}
+
+export function shotTicks(route: Route): Uint8Array | null {
+  if (!route.codes.some((c) => c >= 0 && (c & (FIRE_FLAG | ARM_FLAG)) !== 0)) return null;
+  const busy = new Uint8Array(route.ticks + 1);
+  let at = 0;
+  for (let e = 0; e < route.codes.length; e++) {
+    const c = route.codes[e];
+    if (c >= 0 && (c & FIRE_FLAG) !== 0) {
+      const end = at + route.edgeTicks[e] - (fireHeldAt(c, route.edgeTicks[e] - 1) ? 0 : 1);
+      for (let t = at + 1; t <= end && t <= route.ticks; t++) busy[t] = 1;
+    }
+    if (c >= 0 && (c & ARM_FLAG) !== 0 && at + 1 <= route.ticks) busy[at + 1] = 1;
+    at += route.edgeTicks[e];
+  }
+  return busy;
 }
 
 export function solveSection(col: Collision, course: Course, sections: readonly Section[], k: number, start: Float64Array, kinds: Uint8Array, o: SolveOpts): Solved {

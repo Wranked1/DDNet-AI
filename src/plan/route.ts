@@ -1,4 +1,5 @@
 import type { Collision } from "../core/collision.ts";
+import { freezeTicksOf } from "../core/collision.ts";
 import { TILE_TELEIN, TILE_TELEINEVIL, TUNING } from "../core/tuning.ts";
 
 export type MoveKind = "walk" | "fall" | "jump" | "hook" | "kill";
@@ -710,9 +711,12 @@ export class RouteRunner {
 
   private readonly earlyFreeze: boolean;
 
+  private readonly freezeMoveTicks: number;
+
   constructor(route: RouteStep[], collision?: Collision, opts?: { earlyFreeze?: boolean }) {
     this.steps = route;
     this.earlyFreeze = opts?.earlyFreeze === true;
+    this.freezeMoveTicks = collision === undefined ? FREEZE_MOVE_TICKS : freezeTicksOf(collision) + 50;
     this.grid = collision === undefined ? null : gridOf(collision);
     if (route.length === 0) this.state = "arrived";
   }
@@ -783,7 +787,7 @@ export class RouteRunner {
     if (self.frozen) {
 
       this.frozenTicks++;
-      if (this.frozenTicks > (this.freezePlanned() ? FREEZE_MOVE_TICKS : FROZEN_GIVE_UP_TICKS)) {
+      if (this.frozenTicks > (this.freezePlanned() ? this.freezeMoveTicks : FROZEN_GIVE_UP_TICKS)) {
         this.state = "stuck";
         this.reason = `froze on the way at step ${this.at + 1}/${this.steps.length}`;
       }

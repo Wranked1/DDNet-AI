@@ -5,7 +5,7 @@ const { KEYS } = require("./patch.js");
 
 const MAX_IMPORT_BYTES = 64 * 1024;
 
-const IMPORT_KEYS = KEYS.filter((k) => !SECRET_NAMES.test(k) && k !== "lan");
+const IMPORT_KEYS = KEYS.filter((k) => !SECRET_NAMES.test(k) && k !== "lan" && k !== "telemetry");
 
 function exportText(settings) {
   const src = settings !== null && typeof settings === "object" && !Array.isArray(settings) ? settings : {};

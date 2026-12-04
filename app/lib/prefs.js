@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const LOGIC = require("../ui/logic.js");
+const ADS = require("./ads.js");
 
 const DEFAULT_HOTKEY = "CommandOrControl+Shift+F9";
 
@@ -38,6 +39,8 @@ const DEFAULTS = Object.freeze({
   gpu: true,
 
   newsSeen: "",
+
+  adCache: null,
 });
 
 const LANGS = new Set(["auto", "ru", "en"]);
@@ -99,6 +102,7 @@ function sanitize(raw) {
   if (LOGIC.THEMES.includes(src.theme)) out.theme = src.theme;
   if (isValidAccelerator(src.hotkey)) out.hotkey = src.hotkey;
   if (isNewsId(src.newsSeen)) out.newsSeen = src.newsSeen;
+  out.adCache = ADS.sanitizeCache(src.adCache);
   if (LANGS.has(src.lang)) out.lang = src.lang;
   if (Number.isInteger(src.logHeight) && src.logHeight >= 0 && src.logHeight <= 5000) out.logHeight = src.logHeight;
   if (Number.isInteger(src.webPort) && src.webPort >= 1024 && src.webPort <= 65535) out.webPort = src.webPort;

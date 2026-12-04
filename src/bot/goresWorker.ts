@@ -3,8 +3,12 @@ import { readlinkSync } from "node:fs";
 import { setPriority } from "node:os";
 import { Collision } from "../core/collision.ts";
 import { GOALS_KEPT_SOLVER, goresSource } from "../plan/goresMap.ts";
+import { BOT_RACE_COURSE_FLAGS, BOT_RACE_COURSE_MODE, raceSourceFrom, raceSourceOrWhy } from "../plan/raceCourse.ts";
+import { soloRaceCourse } from "../plan/soloCourse.ts";
 import type { CourseSource, MapSolution, SolvedSection, SolverEvent } from "../plan/goresMap.ts";
 import { MapSolver, POLISH_PASSES } from "../plan/goresSolver.ts";
+import { SoloWalk } from "../plan/soloWalk.ts";
+import type { WalkEvent } from "../plan/soloWalk.ts";
 import type { FromGores, GoresInit } from "./goresThread.ts";
 import { FLAG_BEAT, FLAG_DUTY, FLAG_PAUSE, FLAG_SLEEP, FLAG_STOP } from "./goresThread.ts";
 import { setFloat32 } from "../core/float.ts";
@@ -29,10 +33,13 @@ const flags = new Int32Array(init.flags);
 let last = performance.now();
 let owed = 0;
 
-let lastProgress: Extract<SolverEvent, { t: "progress" }> | null = null;
+let lastProgress: Extract<FromGores, { t: "progress" }> | null = null;
 let lastSent = performance.now();
 
-let polishNews: Extract<SolverEvent, { t: "polish" }> | null = null;
+let polishNews: Extract<FromGores, { t: "polish" }> | null = null;
+
+let pathEnd: number | undefined;
+const ofCourse = (reach: number | undefined): { reach?: number; pathEnd?: number } => (pathEnd === undefined ? {} : { pathEnd, ...(reach === undefined ? {} : { reach: Math.min(reach, pathEnd) }) });
 
 function heartbeat(): void {
   const now = performance.now();
@@ -61,15 +68,20 @@ function gate(): void {
 
 const own = (sec: SolvedSection): SolvedSection => ({ ...sec, startState: sec.startState.slice(), endState: sec.endState.slice() });
 
-function forward(solver: MapSolver): boolean {
+function forward(solver: { takeEvents(): (SolverEvent | WalkEvent)[]; readonly reach: number }): boolean {
   let over = false;
   for (const taken of solver.takeEvents()) {
-    let ev = taken;
-    if (ev.t === "progress") lastProgress = ev;
+    let ev: FromGores = taken;
+    if (ev.t === "progress") ev = lastProgress = { ...ev, ...ofCourse(solver.reach) };
     else if (ev.t === "section") {
 
-      if (lastProgress !== null) lastProgress = { ...lastProgress, done: ev.idx + 1, total: Math.max(lastProgress.total, ev.idx + 1) };
+      if (lastProgress !== null) lastProgress = { ...lastProgress, done: ev.idx + 1, total: Math.max(lastProgress.total, ev.idx + 1), ...ofCourse(solver.reach) };
       ev = { ...ev, sec: own(ev.sec) };
+    } else if (ev.t === "sections") {
+
+      const n = ev.idx + ev.secs.length;
+      if (lastProgress !== null) lastProgress = { ...lastProgress, done: n, total: Math.max(lastProgress.total, n), ...ofCourse(solver.reach) };
+      ev = { ...ev, secs: ev.secs.map(own) };
     } else if (ev.t === "done") ev = { ...ev, sol: { ...ev.sol, sections: ev.sol.sections.map(own) } };
     lastSent = performance.now();
     post(ev);
@@ -79,14 +91,15 @@ function forward(solver: MapSolver): boolean {
 }
 
 function polishPass(col: Collision, source: CourseSource, index: number, total: number, resume: MapSolution | null): { sol: MapSolution | null; stopped: boolean } {
+  let pass: MapSolver | null = null;
   const say = (done: number, of: number): void => {
-    polishNews = { t: "polish", pass: index + 1, of: POLISH_PASSES.length, done, total: of };
+    polishNews = { t: "polish", pass: index + 1, of: POLISH_PASSES.length, done, total: of, ...ofCourse(pass === null ? undefined : pass.reach) };
     lastSent = performance.now();
     post(polishNews);
   };
 
   say(0, total);
-  const pass = new MapSolver(col, source, { ...init.solverOpts, fieldV: POLISH_PASSES[index].fieldV }, resume, gate);
+  pass = new MapSolver(col, source, { handoff: false, ...init.solverOpts, fieldV: POLISH_PASSES[index].fieldV }, resume, gate);
   const run = pass.run();
   let step = run.next();
   while (step.done !== true) {
@@ -129,17 +142,31 @@ function polish(col: Collision, source: CourseSource, first: MapSolution): void 
   }
 }
 
-let solver: MapSolver | null = null;
+let solver: MapSolver | SoloWalk | null = null;
 
 function main(): void {
 
   gate();
   const col = Collision.fromSnapshot(init.snapshot);
-  const source = goresSource(col, GOALS_KEPT_SOLVER);
+
+  let source: CourseSource | null;
+  let why = "no course";
+
+  if (init.kind === "race" && init.course !== undefined && init.course.course.width === col.width && init.course.course.height === col.height) source = raceSourceFrom(col, init.course, GOALS_KEPT_SOLVER, init.weapons === true);
+  else if (init.kind === "race") {
+
+    const solo = init.ladder === true ? soloRaceCourse(col) : null;
+    const made = solo === null ? raceSourceOrWhy(col, GOALS_KEPT_SOLVER, BOT_RACE_COURSE_MODE, init.weapons === true, BOT_RACE_COURSE_FLAGS) : "why" in solo ? solo : raceSourceFrom(col, solo.made, GOALS_KEPT_SOLVER, init.weapons === true);
+    if ("why" in made) {
+      source = null;
+      why = `no race course (${made.why})`;
+    } else source = made;
+  } else source = goresSource(col, GOALS_KEPT_SOLVER);
   if (source === null) {
-    post({ t: "failed", why: "no course" });
+    post({ t: "failed", why });
     return;
   }
+  pathEnd = source.course.path.length - 1;
 
   if (init.resume !== null && init.resume.complete) {
     if (init.polish !== false) polish(col, source, init.resume);
@@ -147,10 +174,12 @@ function main(): void {
   }
 
   const had = init.resume === null ? 0 : init.resume.solvedPrefix;
-  lastProgress = { t: "progress", done: had, total: init.resume === null ? 0 : init.resume.total, section: had, level: 0, note: "starting" };
+
+  lastProgress = { t: "progress", done: had, total: init.resume === null ? 0 : init.resume.total, section: had, level: 0, note: "starting", ...ofCourse(undefined) };
   post(lastProgress);
   lastSent = performance.now();
-  solver = new MapSolver(col, source, init.solverOpts, init.resume, gate);
+
+  solver = init.ladder === true && source.kind === "race" ? new SoloWalk(col, source, { resume: init.resume, given: init.solverOpts, gate }) : new MapSolver(col, source, init.solverOpts, init.resume, gate);
   const run = solver.run();
   let step = run.next();
   while (step.done !== true) {

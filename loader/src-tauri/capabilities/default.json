@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The loader's one window: dragging it by the title bar, and hearing the close the Rust side holds back during an install. Everything else goes through the loader's own commands.",
+  "windows": ["main"],
+  "permissions": ["core:window:allow-start-dragging", "core:event:allow-listen"]
+}

@@ -15,7 +15,13 @@ import {
   TILEFLAG_ROTATE,
   TILEFLAG_XFLIP,
   TILEFLAG_YFLIP,
+  ENTITY_DOOR,
+  ENTITY_LASER_LONG,
+  ENTITY_LASER_SHORT,
+  ENTITY_OFFSET,
   TILE_AIR,
+  TILE_ALLOW_BLUE_TELE_GUN,
+  TILE_ALLOW_TELE_GUN,
   TILE_DEATH,
   TILE_DFREEZE,
   TILE_ENTITY_ARMOR_1,
@@ -29,14 +35,22 @@ import {
   TILE_ENTITY_WEAPON_LASER,
   TILE_ENTITY_WEAPON_SHOTGUN,
   TILE_FREEZE,
+  TILE_JUMP,
   TILE_LFREEZE,
   TILE_LUNFREEZE,
   TILE_NOHOOK,
+  TILE_NOLASER,
+  TILE_NPH_ENABLE,
   TILE_SOLID,
   TILE_SPEED_BOOST_OLD,
   TILE_STOP,
   TILE_STOPA,
   TILE_STOPS,
+  TILE_SUBTRACT_TIME,
+  TILE_SWITCHCLOSE,
+  TILE_SWITCHOPEN,
+  TILE_SWITCHTIMEDCLOSE,
+  TILE_SWITCHTIMEDOPEN,
   TILE_TELECHECK,
   TILE_TELECHECKIN,
   TILE_TELECHECKINEVIL,
@@ -44,6 +58,8 @@ import {
   TILE_TELEIN,
   TILE_TELEINEVIL,
   TILE_TELEOUT,
+  TILE_TELEINHOOK,
+  CFLAG_TELEINHOOK,
   TILE_TELE_LASER_DISABLE,
   TILE_THROUGH,
   TILE_THROUGH_ALL,
@@ -52,6 +68,7 @@ import {
   TILE_UNFREEZE,
   TUNE_ZONE_COUNT,
   TUNING,
+  SERVER_TICK_SPEED,
 } from "./tuning.ts";
 import type { TuningParams } from "./tuning.ts";
 import { fngGameTile, isFngSpike } from "./fng.ts";
@@ -165,6 +182,79 @@ type Derived = {
   hookSat: Uint32Array;
 };
 
+export type MapConfig = {
+
+  freezeDelay: number;
+
+  hit: boolean;
+
+  endlessDrag: boolean;
+
+  oldLaser: boolean;
+
+  oldTeleportHook: boolean;
+
+  oldTeleportWeapons: boolean;
+
+  teleportHoldHook: boolean;
+
+  teleportLoseWeapons: boolean;
+
+  deepfly: boolean;
+
+  soloServer: boolean;
+
+  destroyBulletsOnDeath: boolean;
+  destroyLasersOnDeath: boolean;
+
+  resetPickups: boolean;
+
+  plasmaRange: number;
+  plasmaPerSec: number;
+
+  draggerRange: number;
+};
+
+export const DEFAULT_MAP_CONFIG: Readonly<MapConfig> = Object.freeze({
+  freezeDelay: 3,
+  hit: true,
+  endlessDrag: false,
+  oldLaser: false,
+  oldTeleportHook: false,
+  oldTeleportWeapons: false,
+  teleportHoldHook: false,
+  teleportLoseWeapons: false,
+  deepfly: true,
+  soloServer: false,
+  destroyBulletsOnDeath: true,
+  destroyLasersOnDeath: false,
+  resetPickups: false,
+  plasmaRange: 700,
+  plasmaPerSec: 3,
+  draggerRange: 700,
+});
+
+export type MapRules = MapConfig & { noPlayerCollision: boolean; noPlayerHooking: boolean };
+
+export function freezeTicksOf(col: { readonly rules: Readonly<MapRules> }): number {
+  return col.rules.freezeDelay * SERVER_TICK_SPEED;
+}
+
+export const TILE_OLDLASER = 71;
+export const TILE_NPC = 72;
+export const TILE_EHOOK = 73;
+export const TILE_NOHIT = 74;
+export const TILE_NPH = 75;
+
+export function rulesDiffOf(rules: Readonly<MapRules>, fields?: readonly (keyof MapRules)[]): string {
+  const def: Readonly<MapRules> = { ...DEFAULT_MAP_CONFIG, noPlayerCollision: false, noPlayerHooking: false };
+  const out: string[] = [];
+  for (const k of fields ?? (Object.keys(def) as (keyof MapRules)[])) {
+    if (rules[k] !== def[k]) out.push(`${k}=${typeof rules[k] === "boolean" ? (rules[k] ? 1 : 0) : rules[k]}`);
+  }
+  return out.join(" ");
+}
+
 export type CollisionExtras = {
 
   tileFlags?: Uint8Array;
@@ -173,12 +263,31 @@ export type CollisionExtras = {
 
   noWeakHook?: boolean;
 
+  svTeam?: 0 | 1 | 2 | 3;
+
   tune?: { number: Uint8Array; type: Uint8Array };
 
   zoneTuning?: ReadonlyMap<number, TuningParams>;
 
   fng?: boolean;
+
+  switchLayer?: SwitchLayerData;
+
+  switchOpen?: readonly number[];
+
+  config?: Readonly<MapConfig>;
 };
+
+export type SwitchTarget = {
+  readonly tick: number;
+  setSwitch(team: number, number: number, active: boolean, endTick?: number): void;
+  switchActive(team: number, number: number): boolean;
+  switchEndTick(team: number, number: number): number;
+};
+
+export type SwitchLayerData = { number: Uint8Array; type: Uint8Array; flags: Uint8Array; delay: Uint8Array };
+
+export type Door = { x: number; y: number; number: number; length: number; dirX: number; dirY: number };
 
 export type CollisionSnapshot = {
   width: number;
@@ -189,10 +298,15 @@ export type CollisionSnapshot = {
   tileFlags: Uint8Array;
   front: { index: Uint8Array; flags: Uint8Array } | undefined;
   noWeakHook: boolean;
+  svTeam?: 0 | 1 | 2 | 3;
   tune?: { number: Uint8Array; type: Uint8Array };
   zoneTuning?: ReadonlyMap<number, TuningParams>;
 
   fng?: boolean;
+  switchLayer?: SwitchLayerData;
+  switchOpen?: readonly number[];
+
+  config?: Readonly<MapConfig>;
 };
 
 export class Collision {
@@ -223,7 +337,43 @@ export class Collision {
   readonly frontIndex: Uint8Array | undefined;
   readonly frontFlags: Uint8Array | undefined;
 
+  private readonly swNumber: Uint8Array | undefined;
+  private readonly swType: Uint8Array | undefined;
+  private readonly swDelay: Uint8Array | undefined;
+
+  private readonly swRaw: SwitchLayerData | undefined;
+
+  readonly highestSwitchNumber: number = 0;
+
+  readonly hasSwitch: boolean = false;
+
+  readonly doors: readonly Door[] = [];
+  private readonly doorIndex: Uint8Array | undefined;
+  private readonly doorFlags: Uint8Array | undefined;
+  private readonly doorNumber: Uint8Array | undefined;
+
+  readonly hasDoors: boolean = false;
+
+  readonly switchButtonNumbers: readonly number[] = [];
+
+  private readonly switchOpenSet: ReadonlySet<number>;
+
+  switchSeed: ((sim: SwitchTarget) => void) | null = null;
+
+  readonly hasHookTele: boolean = false;
+
+  readonly hookTeleType: number = TILE_TELEINHOOK;
+
+  readonly config: Readonly<MapConfig>;
+  readonly rules: Readonly<MapRules>;
+
+  private hookTeleSat: Uint32Array | undefined;
+
   readonly noWeakHook: boolean;
+
+  readonly svTeam: 0 | 1 | 2 | 3 | undefined;
+
+  private readonly svTeamSetting: 0 | 1 | 2 | 3 | undefined;
 
   readonly tuneNumber: Uint8Array | undefined;
   readonly tuneType: Uint8Array | undefined;
@@ -268,6 +418,28 @@ export class Collision {
       }
     }
     this.noWeakHook = extras?.noWeakHook ?? false;
+
+    const config: Readonly<MapConfig> = this.fng ? DEFAULT_MAP_CONFIG : (extras?.config ?? DEFAULT_MAP_CONFIG);
+    this.config = config;
+    const rules: MapRules = { ...config, noPlayerCollision: false, noPlayerHooking: false };
+    if (!this.fng) {
+      const fi = this.frontIndex;
+      for (let i = 0; i < tiles.length; i++) {
+        for (let layer = 0; layer < 2; layer++) {
+          const t = layer === 0 ? tiles[i] : fi !== undefined ? fi[i] : 0;
+          if (t < TILE_OLDLASER || t > TILE_NPH) continue;
+          if (t === TILE_OLDLASER) rules.oldLaser = true;
+          else if (t === TILE_NPC) rules.noPlayerCollision = true;
+          else if (t === TILE_EHOOK) rules.endlessDrag = true;
+          else if (t === TILE_NOHIT) rules.hit = false;
+          else rules.noPlayerHooking = true;
+        }
+      }
+    }
+    this.rules = Object.freeze(rules);
+
+    this.svTeamSetting = extras?.svTeam;
+    this.svTeam = rules.soloServer ? 3 : extras?.svTeam;
     const tune = extras?.tune;
     if (tune !== undefined && tune.number.length === tiles.length && tune.type.length === tiles.length) {
       this.tuneNumber = tune.number;
@@ -291,12 +463,41 @@ export class Collision {
         }
       }
     }
+
+    if (rules.soloServer || rules.noPlayerCollision || rules.noPlayerHooking) {
+      const changed = new Map<TuningParams, TuningParams>();
+      for (let z = 0; z < TUNE_ZONE_COUNT; z++) {
+        const solo = rules.soloServer;
+        const coll0 = solo || (z === 0 && rules.noPlayerCollision);
+        const hook0 = solo || (z === 0 && rules.noPlayerHooking);
+        if (!coll0 && !hook0) continue;
+        const base = zoneSets[z];
+
+        let set = z === 0 ? undefined : changed.get(base);
+        if (set === undefined) {
+          set = { ...base };
+          if (coll0) set.playerCollision = 0;
+          if (hook0) set.playerHooking = 0;
+          if (z !== 0) changed.set(base, set);
+        }
+        zoneSets[z] = set;
+      }
+      tuned = true;
+    }
     this.zoneSets = zoneSets;
     this.tuned = tuned;
     for (let i = 0; i < tiles.length; i++) this.setTile(i, tiles[i]);
     if (tele !== undefined && tele.types.length === tiles.length) {
       this.teleType = tele.types;
       this.teleNumber = tele.numbers;
+      const hookType = rules.oldTeleportHook ? TILE_TELEIN : TILE_TELEINHOOK;
+      this.hookTeleType = hookType;
+      for (let i = 0; i < tele.types.length; i++) {
+        if (tele.types[i] === hookType && tele.numbers[i] !== 0) {
+          this.hasHookTele = true;
+          break;
+        }
+      }
     }
     if (speedup !== undefined && speedup.force.length === tiles.length) {
       this.speedupForce = speedup.force;
@@ -304,6 +505,136 @@ export class Collision {
       this.speedupAngle = speedup.angle;
       this.speedupType = speedup.type !== undefined && speedup.type.length === tiles.length ? speedup.type : undefined;
     }
+    this.switchOpenSet = new Set(extras?.switchOpen ?? []);
+    const sw = extras?.switchLayer;
+    if (sw !== undefined && sw.number.length === tiles.length && sw.type.length === tiles.length && sw.flags.length === tiles.length && sw.delay.length === tiles.length) {
+      this.swRaw = sw;
+      this.hasSwitch = true;
+      this.swNumber = sw.number;
+      this.swDelay = sw.delay;
+
+      const type = new Uint8Array(sw.type);
+      let highest = 0;
+      const buttons = new Set<number>();
+      for (let i = 0; i < type.length; i++) {
+        if (sw.number[i] > highest) highest = sw.number[i];
+        const t = type[i];
+        if (t <= TILE_NPH_ENABLE && !((t >= TILE_JUMP && t <= TILE_SUBTRACT_TIME) || t === TILE_ALLOW_TELE_GUN || t === TILE_ALLOW_BLUE_TELE_GUN)) type[i] = 0;
+      }
+      this.swType = type;
+      this.highestSwitchNumber = highest;
+      for (let i = 0; i < type.length; i++) {
+        const t = type[i];
+        if ((t === TILE_SWITCHTIMEDOPEN || t === TILE_SWITCHTIMEDCLOSE || t === TILE_SWITCHOPEN || t === TILE_SWITCHCLOSE) && sw.number[i] > 0) buttons.add(sw.number[i]);
+      }
+      this.switchButtonNumbers = Array.from(buttons).sort((a, b) => a - b);
+      this.doorIndex = new Uint8Array(tiles.length);
+      this.doorFlags = new Uint8Array(tiles.length);
+      this.doorNumber = new Uint8Array(tiles.length);
+      this.doors = this.buildDoors();
+      if (this.doors.length > 0) {
+        this.hasDoors = true;
+
+        this.hasStoppers = true;
+      }
+    }
+  }
+
+  private buildDoors(): Door[] {
+    const w = this.width;
+    const h = this.height;
+    const swType = this.swType as Uint8Array;
+    const swNumber = this.swNumber as Uint8Array;
+    const layers: { type: Uint8Array; number: Uint8Array | undefined }[] = [{ type: this.tiles, number: undefined }];
+    if (this.frontIndex !== undefined) layers.push({ type: this.frontIndex, number: undefined });
+    layers.push({ type: swType, number: swNumber });
+    const F = Math.fround;
+    const SIDE_DX = [0, 1, 1, 1, 0, -1, -1, -1];
+    const SIDE_DY = [1, 1, 0, -1, -1, -1, 0, 1];
+    const out: Door[] = [];
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        for (const layer of layers) {
+          const type = layer.type;
+          if (type[i] < ENTITY_OFFSET || type[i] - ENTITY_OFFSET !== ENTITY_DOOR) continue;
+
+          const entity = (ex: number, ey: number): number => (ex < 0 || ex >= w || ey < 0 || ey >= h ? 0 : type[ey * w + ex] - ENTITY_OFFSET);
+          for (let k = 0; k < 8; k++) {
+            const side = entity(x + SIDE_DX[k], y + SIDE_DY[k]);
+            if (side < ENTITY_LASER_SHORT || side > ENTITY_LASER_LONG) continue;
+
+            const rotation = F(F(F(Math.PI) / 4) * k);
+            const door: Door = {
+              x: x * 32 + 16,
+              y: y * 32 + 16,
+              number: layer.number !== undefined ? layer.number[i] : 0,
+              length: 32 * 3 + 32 * (side - ENTITY_LASER_SHORT) * 3,
+              dirX: F(Math.sin(rotation)),
+              dirY: F(Math.cos(rotation)),
+            };
+            out.push(door);
+            this.stopDoorCells(door);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  private stopDoorCells(door: Door): void {
+    const w = this.width;
+    const h = this.height;
+    const F = Math.fround;
+    const cell = (px: number, py: number): number => clamp(Math.trunc(px / 32), 0, w - 1) + clamp(Math.trunc(py / 32), 0, h - 1) * w;
+
+    const own = cell(Math.trunc(door.x), Math.trunc(door.y));
+    const t = this.tiles[own];
+    if (t >= TILE_SOLID && t <= TILE_NOLASER) return;
+    const fi = this.frontIndex;
+    if (fi !== undefined && (fi[own] === TILE_DEATH || fi[own] === TILE_NOLASER)) return;
+    const doorIndex = this.doorIndex as Uint8Array;
+    const doorFlags = this.doorFlags as Uint8Array;
+    const doorNumber = this.doorNumber as Uint8Array;
+    for (let i = 0; i < door.length - 1; i++) {
+      const cx = F(door.x + F(door.dirX * i));
+      const cy = F(door.y + F(door.dirY * i));
+
+      const rx = roundToInt32(cx);
+      const ry = roundToInt32(cy);
+      const c = cell(rx, ry);
+      const tile = this.tiles[c];
+      if (tile === TILE_SOLID || tile === TILE_NOHOOK) break;
+      doorIndex[c] = TILE_STOPA;
+      doorFlags[c] = 0;
+      doorNumber[c] = door.number;
+    }
+  }
+
+  getSwitchType(index: number): number {
+    if (index < 0 || this.swType === undefined) return 0;
+    return this.swType[index] ?? 0;
+  }
+
+  getSwitchNumber(index: number): number {
+    if (index < 0 || this.swType === undefined || this.swNumber === undefined) return 0;
+    const n = this.swNumber[index] ?? 0;
+    return (this.swType[index] ?? 0) > 0 && n > 0 && n <= this.highestSwitchNumber ? n : 0;
+  }
+
+  getSwitchDelay(index: number): number {
+    if (index < 0 || this.swType === undefined || this.swDelay === undefined) return 0;
+    return (this.swType[index] ?? 0) > 0 ? (this.swDelay[index] ?? 0) : 0;
+  }
+
+  doorNumberAt(index: number): number {
+    const di = this.doorIndex;
+    if (di === undefined || index < 0 || index >= di.length || di[index] === 0) return -1;
+    return (this.doorNumber as Uint8Array)[index];
+  }
+
+  switchActiveByDefault(number: number): boolean {
+    return !(this.highestSwitchNumber > 0 && number >= 0 && number <= this.highestSwitchNumber && this.switchOpenSet.has(number));
   }
 
   snapshot(): CollisionSnapshot {
@@ -312,12 +643,20 @@ export class Collision {
     const front = this.frontIndex !== undefined && this.frontFlags !== undefined ? { index: this.frontIndex, flags: this.frontFlags } : undefined;
     const tune = this.tuneNumber !== undefined && this.tuneType !== undefined ? { number: this.tuneNumber, type: this.tuneType } : undefined;
     const snap: CollisionSnapshot = { width: this.width, height: this.height, tiles: this.rawTiles, tele, speedup: sp, tileFlags: this.tileFlags, front, noWeakHook: this.noWeakHook, tune, zoneTuning: this.zoneMap };
+
+    const svTeam = this.svTeamSetting;
+    if (svTeam !== undefined) snap.svTeam = svTeam;
+    if (this.config !== DEFAULT_MAP_CONFIG) snap.config = this.config;
     if (this.fng) snap.fng = true;
+    if (this.swRaw !== undefined) {
+      snap.switchLayer = this.swRaw;
+      snap.switchOpen = Array.from(this.switchOpenSet);
+    }
     return snap;
   }
 
   static fromSnapshot(s: CollisionSnapshot): Collision {
-    return new Collision(s.width, s.height, s.tiles, s.tele, s.speedup, { tileFlags: s.tileFlags, front: s.front, noWeakHook: s.noWeakHook, tune: s.tune, zoneTuning: s.zoneTuning, fng: s.fng === true });
+    return new Collision(s.width, s.height, s.tiles, s.tele, s.speedup, { tileFlags: s.tileFlags, front: s.front, noWeakHook: s.noWeakHook, svTeam: s.svTeam, tune: s.tune, zoneTuning: s.zoneTuning, fng: s.fng === true, switchLayer: s.switchLayer, switchOpen: s.switchOpen, config: s.config });
   }
 
   get revision(): number {
@@ -449,6 +788,13 @@ export class Collision {
     const r = fl;
     const a = float32 ? r((this.speedupAngle?.[index] ?? 0) * r(r(Math.PI) / 180)) : ((this.speedupAngle?.[index] ?? 0) * Math.PI) / 180;
     return { force: f[index], maxSpeed: this.speedupMax?.[index] ?? 0, dirX: r(Math.cos(a)), dirY: r(Math.sin(a)), type: this.speedupType?.[index] ?? TILE_SPEED_BOOST_OLD };
+  }
+
+  stopperBitsAt(index: number, here = false): number {
+    if (index < 0 || index >= this.tiles.length || !this.hasStoppers) return 0;
+    let bits = here ? moveRestrictionsFor(MR_DIR_HERE, this.tiles[index], this.tileFlags[index]) : moveRestrictionsRaw(this.tiles[index], this.tileFlags[index]);
+    if (this.frontIndex !== undefined && this.frontFlags !== undefined) bits |= here ? moveRestrictionsFor(MR_DIR_HERE, this.frontIndex[index], this.frontFlags[index]) : moveRestrictionsRaw(this.frontIndex[index], this.frontFlags[index]);
+    return bits;
   }
 
   setTile(index: number, tile: number): void {
@@ -647,12 +993,13 @@ export class Collision {
     return ((f[top + left] | f[top + right] | f[bottom + left] | f[bottom + right]) & 1) !== 0;
   }
 
-  moveBox(inoutPos: Vec2, inoutVel: Vec2, size: Vec2, elasticity: Vec2): void {
+  moveBox(inoutPos: Vec2, inoutVel: Vec2, size: Vec2, elasticity: Vec2): boolean {
     if (float32) return this.moveBox32(inoutPos, inoutVel, size, elasticity);
     let posX = inoutPos.x;
     let posY = inoutPos.y;
     let velX = inoutVel.x;
     let velY = inoutVel.y;
+    let grounded = false;
     const halfX = size.x * 0.5;
     const halfY = size.y * 0.5;
 
@@ -681,7 +1028,7 @@ export class Collision {
         inoutPos.y = posY;
         inoutVel.x = velX;
         inoutVel.y = velY;
-        return;
+        return false;
       }
 
       for (let i = 0; i <= max; i++) {
@@ -701,6 +1048,7 @@ export class Collision {
           let hits = 0;
 
           if (this.testBoxAt(posX, newY, halfX, halfY)) {
+            if (elasticityY > 0 && velY > 0) grounded = true;
             newY = posY;
             velY *= -elasticityY;
             hits++;
@@ -713,6 +1061,7 @@ export class Collision {
           }
 
           if (hits === 0) {
+            if (elasticityY > 0 && velY > 0) grounded = true;
             newY = posY;
             velY *= -elasticityY;
             newX = posX;
@@ -729,15 +1078,17 @@ export class Collision {
     inoutPos.y = posY;
     inoutVel.x = velX;
     inoutVel.y = velY;
+    return grounded;
   }
 
-  private moveBox32(inoutPos: Vec2, inoutVel: Vec2, size: Vec2, elasticity: Vec2): void {
+  private moveBox32(inoutPos: Vec2, inoutVel: Vec2, size: Vec2, elasticity: Vec2): boolean {
 
     const f = Math.fround;
     let posX = f(inoutPos.x);
     let posY = f(inoutPos.y);
     let velX = f(inoutVel.x);
     let velY = f(inoutVel.y);
+    let grounded = false;
     const halfX = size.x * 0.5;
     const halfY = size.y * 0.5;
 
@@ -766,7 +1117,7 @@ export class Collision {
         inoutPos.y = posY;
         inoutVel.x = velX;
         inoutVel.y = velY;
-        return;
+        return false;
       }
 
       for (let i = 0; i <= max; i++) {
@@ -786,6 +1137,7 @@ export class Collision {
           let hits = 0;
 
           if (this.testBoxAt(posX, newY, halfX, halfY)) {
+            if (elasticityY > 0 && velY > 0) grounded = true;
             newY = posY;
             velY = f(velY * -elasticityY);
             hits++;
@@ -798,6 +1150,7 @@ export class Collision {
           }
 
           if (hits === 0) {
+            if (elasticityY > 0 && velY > 0) grounded = true;
             newY = posY;
             velY = f(velY * -elasticityY);
             newX = posX;
@@ -814,6 +1167,7 @@ export class Collision {
     inoutPos.y = posY;
     inoutVel.x = velX;
     inoutVel.y = velY;
+    return grounded;
   }
 
   movePoint(inoutPos: Vec2, inoutVel: Vec2, elasticity: number, bounces: { count: number } | null): void {
@@ -869,6 +1223,9 @@ export class Collision {
 
     if (this.speedupForce !== undefined && index < this.speedupForce.length && this.speedupForce[index] !== 0) return true;
     if (this.tuneType !== undefined && index < this.tuneType.length && this.tuneType[index] !== 0) return true;
+
+    if (this.doorIndex !== undefined && this.doorIndex[index] !== 0) return true;
+    if (this.swType !== undefined && this.swType[index] !== 0) return true;
     return this.hasStoppers && this.tileExistsNext(index);
   }
 
@@ -900,10 +1257,26 @@ export class Collision {
       return false;
     };
     if (layer(this.tiles, this.tileFlags)) return true;
-    return this.frontIndex !== undefined && this.frontFlags !== undefined && layer(this.frontIndex, this.frontFlags);
+    if (this.frontIndex !== undefined && this.frontFlags !== undefined && layer(this.frontIndex, this.frontFlags)) return true;
+    return this.doorIndex !== undefined && this.doorFlags !== undefined && layer(this.doorIndex, this.doorFlags);
   }
 
-  getMoveRestrictions(pos: Vec2, distance = 18, overrideCenterIndex = -1): number {
+  getMoveRestrictions(pos: Vec2, distance = 18, overrideCenterIndex = -1, doors?: Uint8Array): number {
+    if (doors === undefined || this.doorIndex === undefined) return this.getStopperRestrictions(pos, distance, overrideCenterIndex);
+    const di = this.doorIndex;
+    const dn = this.doorNumber as Uint8Array;
+    let restrictions = this.getStopperRestrictions(pos, distance, overrideCenterIndex);
+    for (let d = 0; d < 5; d++) {
+      let index = this.indexAt(pos.x + MR_DX[d] * distance, pos.y + MR_DY[d] * distance);
+      if (d === MR_DIR_HERE && overrideCenterIndex >= 0) index = overrideCenterIndex;
+      if (di[index] === 0) continue;
+      const n = dn[index];
+      if (n <= this.highestSwitchNumber && doors[n] === 1) restrictions |= moveRestrictionsFor(d, TILE_STOPA, 0);
+    }
+    return restrictions;
+  }
+
+  private getStopperRestrictions(pos: Vec2, distance: number, overrideCenterIndex: number): number {
     if (!this.hasStoppers) return 0;
 
     if (distance >= 0 && distance <= 30 && inRange(pos.x) && inRange(pos.y)) {
@@ -1032,7 +1405,61 @@ export class Collision {
     return out;
   }
 
-  intersectLineHook(pos0: Vec2, pos1: Vec2): { collision: number; outPos: Vec2; outBeforePos: Vec2 } {
+  intersectLineTeleHook(pos0: Vec2, pos1: Vec2): { collision: number; outPos: Vec2; outBeforePos: Vec2; teleNr?: number } {
+    const tt = this.teleType as Uint8Array;
+    const tn = this.teleNumber as Uint8Array;
+    let sat = this.hookTeleSat;
+    if (sat === undefined) {
+      const cells = new Uint8Array(tt.length);
+      const hookType = this.hookTeleType;
+      for (let i = 0; i < tt.length; i++) cells[i] = tt[i] === hookType && tn[i] !== 0 ? 1 : 0;
+      sat = this.hookTeleSat = buildSat(cells, this.width, this.height);
+    }
+    if (this.boxFree(sat, Math.min(pos0.x, pos1.x) - 1, Math.max(pos0.x, pos1.x) + 1, Math.min(pos0.y, pos1.y) - 1, Math.max(pos0.y, pos1.y) + 1)) {
+      return this.intersectLineHook(pos0, pos1);
+    }
+    const f = fl;
+    const round = float32 ? roundToInt32 : roundToInt;
+
+    const tx = pos0.x - pos1.x;
+    const ty = pos0.y - pos1.y;
+    let dx = 0;
+    let dy = 0;
+    if (Math.abs(tx) > Math.abs(ty)) dx = tx < 0 ? -32 : 32;
+    else dy = ty < 0 ? -32 : 32;
+    const x0 = f(pos0.x);
+    const y0 = f(pos0.y);
+    const rx = f(f(pos1.x) - x0);
+    const ry = f(f(pos1.y) - y0);
+    const distance = f(Math.sqrt(f(f(rx * rx) + f(ry * ry))));
+    const end = Math.trunc(f(distance + 1));
+    let lastX = x0;
+    let lastY = y0;
+    for (let k = 0; k <= end; k++) {
+      const a = f(k / end);
+      const px = f(x0 + f(rx * a));
+      const py = f(y0 + f(ry * a));
+      const ix = round(px);
+      const iy = round(py);
+
+      const nx = clamp(Math.trunc(ix / 32), 0, this.width - 1);
+      const ny = clamp(Math.trunc(iy / 32), 0, this.height - 1);
+      const index = ny * this.width + nx;
+      if (tt[index] === this.hookTeleType && tn[index] !== 0) return { collision: CFLAG_TELEINHOOK, outPos: { x: px, y: py }, outBeforePos: { x: lastX, y: lastY }, teleNr: tn[index] };
+      let hit = 0;
+      if (this.checkPoint(ix, iy)) {
+        if (!this.isThrough(ix, iy, dx, dy, pos0, pos1)) hit = this.getCollisionAt(ix, iy);
+      } else if (this.isHookBlocker(ix, iy, pos0, pos1)) {
+        hit = CFLAG_NOHOOK;
+      }
+      if (hit !== 0) return { collision: hit, outPos: { x: px, y: py }, outBeforePos: { x: lastX, y: lastY } };
+      lastX = px;
+      lastY = py;
+    }
+    return { collision: 0, outPos: { x: pos1.x, y: pos1.y }, outBeforePos: { x: pos1.x, y: pos1.y } };
+  }
+
+  intersectLineHook(pos0: Vec2, pos1: Vec2): { collision: number; outPos: Vec2; outBeforePos: Vec2; teleNr?: number } {
     if (float32) return this.intersectLineHook32(pos0, pos1);
     if (!this.hasHookThrough) return this.intersectLine(pos0, pos1);
 
@@ -1243,6 +1670,10 @@ export class Collision {
     };
   }
 
+  intersectLineFloat(pos0: Vec2, pos1: Vec2): { collision: number; outPos: Vec2; outBeforePos: Vec2 } {
+    return this.intersectLine32(pos0, pos1);
+  }
+
   private intersectLine32(pos0: Vec2, pos1: Vec2): { collision: number; outPos: Vec2; outBeforePos: Vec2 } {
 
     const f = Math.fround;
@@ -1304,11 +1735,15 @@ export type Pickup = {
 
   tile: number;
   layer: number;
+
+  number: number;
   x: number;
   y: number;
+
+  moving: boolean;
 };
 
-function isPickupTile(tile: number): boolean {
+export function isPickupTile(tile: number): boolean {
   return (
     tile === TILE_ENTITY_ARMOR_1 || tile === TILE_ENTITY_HEALTH_1 || tile === TILE_ENTITY_WEAPON_SHOTGUN || tile === TILE_ENTITY_WEAPON_GRENADE ||
     tile === TILE_ENTITY_POWERUP_NINJA || tile === TILE_ENTITY_WEAPON_LASER || tile === TILE_ENTITY_ARMOR_SHOTGUN || tile === TILE_ENTITY_ARMOR_GRENADE ||
@@ -1331,8 +1766,14 @@ export class PickupMap {
     for (let y = 0; y < col.height; y++) {
       for (let x = 0; x < col.width; x++) {
         const i = y * col.width + x;
-        if (isPickupTile(col.tiles[i])) this.list.push({ id: this.list.length, tile: col.tiles[i], layer: 0, x: x * 32 + 16, y: y * 32 + 16 });
-        if (front !== undefined && isPickupTile(front[i])) this.list.push({ id: this.list.length, tile: front[i], layer: 1, x: x * 32 + 16, y: y * 32 + 16 });
+
+        const moving = col.tiles[i] === 64 || col.tiles[i] === 65;
+        if (isPickupTile(col.tiles[i])) this.list.push({ id: this.list.length, tile: col.tiles[i], layer: 0, number: 0, x: x * 32 + 16, y: y * 32 + 16, moving: false });
+        if (front !== undefined && isPickupTile(front[i])) this.list.push({ id: this.list.length, tile: front[i], layer: 1, number: 0, x: x * 32 + 16, y: y * 32 + 16, moving });
+        if (col.hasSwitch) {
+          const st = col.getSwitchType(i);
+          if (isPickupTile(st)) this.list.push({ id: this.list.length, tile: st, layer: 2, number: col.getSwitchNumber(i), x: x * 32 + 16, y: y * 32 + 16, moving });
+        }
       }
     }
     this.head = new Int32Array(col.width * col.height).fill(-1);
@@ -1344,7 +1785,7 @@ export class PickupMap {
     }
   }
 
-  within(x: number, y: number, reach: number, out: Pickup[]): void {
+  within(x: number, y: number, reach: number, out: Pickup[], skipMoving = false): void {
     out.length = 0;
     if (this.list.length === 0) return;
     const x0 = Math.max(0, Math.floor((x - reach - 16) / 32));
@@ -1355,6 +1796,7 @@ export class PickupMap {
       for (let tx = x0; tx <= x1; tx++) {
         for (let k = this.head[ty * this.width + tx]; k >= 0; k = this.chain[k]) {
           const p = this.list[k];
+          if (skipMoving && p.moving) continue;
           const dx = p.x - x;
           const dy = p.y - y;
           if (Math.sqrt(dx * dx + dy * dy) >= reach) continue;

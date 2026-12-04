@@ -1,6 +1,6 @@
 import type { Collision } from "../core/collision.ts";
-import { TILE_DEATH, TILE_FREEZE, TILE_NOHOOK, TILE_SOLID } from "../core/tuning.ts";
-import type { Crossing, TileBox, WallRoute } from "./crossing.ts";
+import { TILE_DEATH, TILE_FREEZE, TILE_NOHOOK, TILE_NPC_DISABLE, TILE_NPC_ENABLE, TILE_SOLID, TILE_SOLO_DISABLE, TILE_TELEIN, TILE_TELEINEVIL } from "../core/tuning.ts";
+import type { Crossing, TileBox, WalkLeg, WallRoute } from "./crossing.ts";
 import { hookableAnchor, inAnyBox, inBox, shiftBox, shiftCrossing, wallRouteOk } from "./crossing.ts";
 import { findRoute, spawnTiles } from "../plan/route.ts";
 
@@ -35,6 +35,8 @@ export type WbDef = {
   oneSided?: WbSide;
 
   noRouteNote?: string;
+
+  guard?: false;
 };
 
 export const WB_LEASH_TILES = 3;
@@ -255,7 +257,71 @@ function shift2s(name: string, dx: number, dy: number, size: { w: number; h: num
   return { ...COPY_LOVE_BOX_2S, name, left: right, right, avoid: COPY_LOVE_BOX_2S.avoid.map((b) => shiftBox(b, dx, dy)), crossings: [right.crossing], size };
 }
 
-export const WAYBLOCKS: readonly WbDef[] = [COPY_LOVE_BOX, shiftDef(COPY_LOVE_BOX, "Copy Love Box JoniTee", 182, 212, { w: 600, h: 600 }), COPY_THE_BOX_TF];
+const ME_SPAWN_COMPLEX: TileBox = { x0: 17, y0: 149, x1: 95, y1: 186 };
+
+const ME_CLIMB_TOP: TileBox = { x0: 17, y0: 142, x1: 95, y1: 148 };
+const ME_START_ROOM: TileBox = { x0: 17, y0: 130, x1: 115, y1: 141 };
+const ME_SMALL_ROOM: TileBox = { x0: 32, y0: 93, x1: 57, y1: 101 };
+const ME_TOP_ROOM: TileBox = { x0: 32, y0: 36, x1: 66, y1: 51 };
+const ME_ARENA: TileBox = { x0: 191, y0: 45, x1: 250, y1: 64 };
+
+const ME_MOUTH: TileBox = { x0: 176, y0: 52, x1: 190, y1: 63 };
+const ME_LEGS: readonly WalkLeg[] = [
+
+  { label: "the climb", from: [ME_SPAWN_COMPLEX], to: { zone: [{ x0: 17, y0: 144, x1: 95, y1: 148 }], spot: { tx: 43, ty: 148 }, alt: [{ tx: 48, ty: 148 }, { tx: 69, ty: 148 }] } },
+  { label: "up into the start room", from: [ME_CLIMB_TOP], to: { zone: [{ x0: 17, y0: 131, x1: 115, y1: 141 }], spot: { tx: 39, ty: 141 } } },
+
+  { label: "teleporter 13", from: [ME_START_ROOM], to: { zone: [{ x0: 33, y0: 94, x1: 56, y1: 100 }], spot: { tx: 36, ty: 100 }, tele: true, minSpeed: { dx: 1, dy: 0, v: 3 } } },
+
+  { label: "teleporter 15", brake: true, from: [ME_SMALL_ROOM], to: { zone: [{ x0: 33, y0: 36, x1: 66, y1: 46 }], spot: { tx: 40, ty: 46 }, tele: true } },
+
+  { label: "the corridor", brake: true, planWork: 1_000_000, from: [ME_TOP_ROOM, { x0: 48, y0: 52, x1: 161, y1: 63 }], to: { zone: [{ x0: 162, y0: 53, x1: 175, y1: 63 }], spot: { tx: 168, ty: 63 } } },
+  { label: "into the arena", from: [{ x0: 162, y0: 52, x1: 190, y1: 63 }, ME_ARENA] },
+];
+const ME_WAY: Crossing = {
+  label: "the way to the arena",
+  from: ME_LEGS.flatMap((l) => l.from),
+  chamber: ME_SPAWN_COMPLEX,
+  start: { tx: 47, ty: 185 },
+  anchors: [],
+  landing: [],
+
+  exit: [ME_ARENA, ME_MOUTH],
+  exitTile: { tx: 197, ty: 63 },
+  toward: 1,
+  legs: ME_LEGS,
+
+  needs: [
+    { label: "the solo-off row of the top room's hole", box: { x0: 49, y0: 49, x1: 66, y1: 49 }, tile: TILE_SOLO_DISABLE },
+    { label: "the collision-off column at the corridor's left end", box: { x0: 47, y0: 58, x1: 47, y1: 63 }, tile: TILE_NPC_DISABLE },
+    { label: "the collision-on column beside it", box: { x0: 48, y0: 58, x1: 48, y1: 63 }, tile: TILE_NPC_ENABLE },
+  ],
+};
+const ME_ZONE: TileBox[] = [ME_ARENA, ME_MOUTH];
+
+const ME_APPROACH: TileBox[] = [{ x0: 162, y0: 52, x1: 175, y1: 63 }];
+
+const ME_SPOTS = [
+  { tx: 197, ty: 63 },
+  { tx: 207, ty: 55 },
+  { tx: 181, ty: 59 },
+];
+
+const ME_WATCH = { tx: 190, ty: 60 };
+const ME_SIDE: WbSideDef = side(ME_ZONE, ME_APPROACH, ME_SPOTS, ME_WATCH, ME_WAY);
+const MULTEASYMAP: WbDef = {
+  name: "Multeasymap",
+  left: ME_SIDE,
+  right: ME_SIDE,
+
+  avoid: [{ x0: 43, y0: 52, x1: 47, y1: 66 }],
+  crossings: [ME_WAY],
+  size: { w: 762, h: 212 },
+  oneSided: "left",
+  guard: false,
+};
+
+export const WAYBLOCKS: readonly WbDef[] = [COPY_LOVE_BOX, shiftDef(COPY_LOVE_BOX, "Copy Love Box JoniTee", 182, 212, { w: 600, h: 600 }), COPY_THE_BOX_TF, MULTEASYMAP];
 
 export const HALL_X0 = 76;
 export const HALL_Y0 = 64;
@@ -565,18 +631,62 @@ export function megaRoomMatch(col: Collision, dx: number, dy: number): number {
   return roomMatchOf(col, dx, dy, megaRoomClasses, MEGA_ROOM_CORE[0].length);
 }
 
-export type WbReasonCode = "hall" | "spots" | "anchors" | "start" | "exit" | "room" | "tube";
+export type WbReasonCode = "hall" | "spots" | "anchors" | "start" | "exit" | "room" | "tube" | "legs";
 export type WbReason = { code: WbReasonCode; detail: string };
 
 function checkWbWhy(def: WbDef, col: Collision, whole: boolean): WbReason | null {
   for (const s of [def.left, def.right]) for (const p of s.spots) if (!standable(col, p.tx, p.ty)) return { code: "spots", detail: `spot (${p.tx},${p.ty}) is not standable` };
   for (const c of def.crossings) {
     for (const a of c.anchors) if (!hookableAnchor(col, a.tx, a.ty)) return { code: "anchors", detail: `rope anchor (${a.tx},${a.ty}) is not hookable` };
+    const legsWhy = c.legs === undefined ? null : checkLegsWhy(c.legs, col) ?? checkNeedsWhy(c, col);
+    if (legsWhy !== null) return legsWhy;
     if (!whole) continue;
     if (!standable(col, c.start.tx, c.start.ty)) return { code: "start", detail: `swing start (${c.start.tx},${c.start.ty}) is not standable` };
     for (const b of c.exit) {
       if (b.x0 < 0 || b.y0 < 0 || b.x1 >= col.width || b.y1 >= col.height) return { code: "exit", detail: `passage exit x ${b.x0}-${b.x1}, y ${b.y0}-${b.y1} is off the map` };
       for (let y = b.y0; y <= b.y1; y++) for (let x = b.x0; x <= b.x1; x++) if (col.isFreeze(x * 32 + 16, y * 32 + 16) || col.isSolid(x * 32 + 16, y * 32 + 16)) return { code: "exit", detail: `passage exit tile (${x},${y}) is freeze or wall` };
+    }
+  }
+  return null;
+}
+
+function checkLegsWhy(legs: readonly WalkLeg[], col: Collision): WbReason | null {
+  for (const l of legs) {
+    const to = l.to;
+    if (to === undefined) continue;
+    if (!standable(col, to.spot.tx, to.spot.ty)) return { code: "legs", detail: `${l.label}: spot (${to.spot.tx},${to.spot.ty}) is not standable` };
+
+    for (const p of to.alt ?? []) {
+      const px = p.tx * 32 + 16;
+      const py = p.ty * 32 + 16;
+      if (p.tx < 0 || p.ty < 0 || p.tx >= col.width || p.ty >= col.height || col.isSolid(px, py) || col.isFreeze(px, py)) return { code: "legs", detail: `${l.label}: spot (${p.tx},${p.ty}) is wall or freeze` };
+    }
+    if (to.tele !== true) continue;
+    let door = false;
+    for (const b of l.from) {
+      for (let y = Math.max(0, b.y0); y <= Math.min(col.height - 1, b.y1) && !door; y++) {
+        for (let x = Math.max(0, b.x0); x <= Math.min(col.width - 1, b.x1) && !door; x++) {
+          const i = y * col.width + x;
+          const t = col.teleTypeAtIndex(i);
+          if (t !== TILE_TELEIN && t !== TILE_TELEINEVIL) continue;
+          const outs = col.teleOutsFor(col.teleNumberAtIndex(i));
+          door = outs.length > 0 && outs.every((o) => inAnyBox(to.zone, Math.trunc(o.x / 32), Math.trunc(o.y / 32)));
+        }
+      }
+    }
+    if (!door) return { code: "legs", detail: `${l.label}: no teleporter in its start that lets out in its zone` };
+  }
+  return null;
+}
+
+function checkNeedsWhy(c: Crossing, col: Collision): WbReason | null {
+  for (const n of c.needs ?? []) {
+    for (let y = n.box.y0; y <= n.box.y1; y++) {
+      for (let x = n.box.x0; x <= n.box.x1; x++) {
+        const i = y * col.width + x;
+        const ok = x >= 0 && y >= 0 && x < col.width && y < col.height && (col.rawTileAtIndex(i) === n.tile || col.frontIndex?.[i] === n.tile);
+        if (!ok) return { code: "legs", detail: `${n.label}: tile (${x},${y}) is not ${n.tile}` };
+      }
     }
   }
   return null;

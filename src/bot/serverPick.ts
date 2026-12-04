@@ -1,3 +1,4 @@
+import { heldRow } from "./heldHosts.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isIPv6 } from "node:net";
 import { dirname } from "node:path";
@@ -64,7 +65,7 @@ export function isIpv6Row(r: { address: string }): boolean {
   return r.address.startsWith("[");
 }
 
-const str = (v: unknown, max = 128): string => (typeof v === "string" ? v.slice(0, max) : "");
+const str = (v: unknown, max = 128): string => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").slice(0, max) : "");
 
 export function parseMaster(json: unknown): ServerRow[] {
   const list = json !== null && typeof json === "object" && Array.isArray((json as { servers?: unknown }).servers) ? (json as { servers: unknown[] }).servers : [];
@@ -77,6 +78,7 @@ export function parseMaster(json: unknown): ServerRow[] {
     if (address === null || seen.has(address)) continue;
     seen.add(address);
     const info = e.info !== null && typeof e.info === "object" ? e.info : {};
+    if (heldRow({ address, name: str(info.name) })) continue;
     const clients = Array.isArray(info.clients) ? (info.clients as unknown[]).filter((c): c is Record<string, unknown> => c !== null && typeof c === "object") : [];
     const map = info.map !== null && typeof info.map === "object" ? (info.map as { name?: unknown }).name : info.map;
     rows.push({

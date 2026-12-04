@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, s
 import { dirname, join } from "node:path";
 import { availableParallelism } from "node:os";
 import { lookup as dnsLookup } from "node:dns/promises";
+import { heldAddress, heldName } from "./heldHosts.ts";
 import { isIP, isIPv6 } from "node:net";
 import { fileURLToPath } from "node:url";
 import type { Vec2 } from "../core/vmath.ts";
@@ -76,10 +77,21 @@ import type { HandsOther, HandsOut, HandsPoint, HandsStats } from "./hands.ts";
 import { HumanCursor, cursorTee, hintFrom } from "./cursor.ts";
 import type { CursorHint, CursorProducer, CursorShape } from "./cursor.ts";
 import { deadZone, findRoute, spawnTiles } from "../plan/route.ts";
-import { RaceDriver, isRaceMap, raceMapLikely } from "../plan/race.ts";
-import { GoresDriver } from "../plan/goresDriver.ts";
-import { goresSource, mapKeyOf, withSpawnRebuilt } from "../plan/goresMap.ts";
-import type { CourseSource, MapSolution, SolvedSection } from "../plan/goresMap.ts";
+import { RaceClock, RaceDriver, isRaceMap, parseFinishLine, raceMapLikely } from "../plan/race.ts";
+import { GoresDriver, SOLO_RACE_DRIVER_OPTS } from "../plan/goresDriver.ts";
+import { DUO_RESTART_TICKS, DuoDriver } from "../plan/duoDriver.ts";
+import type { DuoMsg, DuoStats } from "../plan/duoDriver.ts";
+import type { GoresStats } from "../plan/goresDriver.ts";
+import { DUO_MAIN_ROLE_DEFAULT, duoActiveTee, duoMainRoleOf, duoMainTee, duoTeeOf } from "../plan/duoRoles.ts";
+import type { DuoMainRole } from "../plan/duoRoles.ts";
+import { DdraceTeam } from "./ddraceTeam.ts";
+import type { TeamEvent, TeamStep } from "./ddraceTeam.ts";
+import { goresCourseHash, goresSource, mapKeyOf, withSpawnRebuilt } from "../plan/goresMap.ts";
+import type { CourseSource, DuoSolution, MapSolution, SolvedSection, SourceKind } from "../plan/goresMap.ts";
+import { raceSourceFrom } from "../plan/raceCourse.ts";
+import type { RaceCourse } from "../plan/raceCourse.ts";
+import { soloCourseBuilds } from "../plan/soloCourse.ts";
+import type { HintInit, RaceHint } from "./goresHintThread.ts";
 import { FreezeMemory } from "../plan/memory.ts";
 import { gridHash } from "../plan/routeChoice.ts";
 import type { RouteStep } from "../plan/route.ts";
@@ -91,13 +103,18 @@ import { findIncidents, mergeOverlapping } from "../watch/incidents.ts";
 import { autoSpotsUsed, loadUserLibrary, saveUserLibrary, userLibraryDirty } from "../plan/segmentLibrary.ts";
 import { DUTY_PERCENT, FIGHT_DUTY_PERCENT, LibraryBuilder } from "./libraryThread.ts";
 import type { AutoStatus } from "./libraryThread.ts";
+import { Worker } from "node:worker_threads";
 import { DUTY_PERCENT as GORES_DUTY_PERCENT, GORES_LOW_DUTY_PERCENT, SPARE_DUTY_PERCENT as GORES_SPARE_DUTY_PERCENT, GoresSolveHost } from "./goresThread.ts";
 import { getPack } from "./goresPackFetch.ts";
 import type { PackFetchFn, PackMiss } from "./goresPackFetch.ts";
 import { float32, setFloat32 } from "../core/float.ts";
 import type { GoresSolveStatus } from "./goresThread.ts";
-import { POLISH_PASSES } from "../plan/goresMap.ts";
-import { dropPolishPartial, dropSolving, loadPolishPartial, loadSolution, savePolishPartial, saveSolution, solutionFileState, solutionWrittenMs, solvingAgeMs, touchSolving } from "./goresStore.ts";
+import { CHAT_NEWS, LOG_NEWS, SolveNewsTimer, chatLineOf, eventLineOf, solveLine } from "./solveProgress.ts";
+import { POLISH_PASSES, clockBaseMismatch, raceCourseHash, rulesRefusal, soloKeyOf, solutionFits, solutionMismatch } from "../plan/goresMap.ts";
+import { clockDependent, clockworkOf, unportedOf } from "../core/clockwork.ts";
+import { dropPolishPartial, dropSolving, loadDuo, loadPolishPartial, loadSolution, savePolishPartial, saveSolution, solutionFileState, solutionWrittenMs, solvingAgeMs, touchSolving } from "./goresStore.ts";
+import { SHIPPED_DUO_DIR, duoRouteFor } from "./duoRoutes.ts";
+import { SHIPPED_SOLO_DIR, shippedSoloRoute, soloRouteFor } from "./soloRoutes.ts";
 import { LAG_MARGIN_TICKS, Navigator, PATHFIND_DEFAULT, WALK_BRAKE_TICKS, hazardWithinPx, pathfindModeOf, prepareWalks, teleGoals, tileGoal } from "./navigate.ts";
 import { ADAPT_FLOOR, AdaptiveSearch, LagWatch, LOW_CPU, STRONG_WB } from "./cpuLoad.ts";
 import type { LagSummary } from "./cpuLoad.ts";
@@ -106,7 +123,7 @@ import type { Crossing } from "./crossing.ts";
 import { inAnyBox, inBox } from "./crossing.ts";
 import { WB_CHAIN, WB_GUARD, WbSideChooser, inWbHall, inWbLeash, inWbZone, otherSide, sideAt, sideDef, wayblockWithReason, wbGuardGeom, wbMeasuredOn, wbSides, wbWalkAllowed } from "./wayblock.ts";
 import type { WbDef, WbSide } from "./wayblock.ts";
-import { alertFromBroadcast, cleanBroadcast, installNetworkGuard, isMapDownloadError, keepMapOnGameConnection, patchAlerts, patchHuffman, patchIdentity, patchRedirect, patchSnapshotDecoder, patchSocketFamily, patchTuneParams } from "./netPatch.ts";
+import { alertFromBroadcast, cleanBroadcast, installNetworkGuard, isMapDownloadError, keepMapOnGameConnection, patchAlerts, patchHuffman, patchIdentity, patchMapParse, patchMapSize, patchRedirect, patchSnapshotDecoder, patchSocketFamily, patchTuneParams } from "./netPatch.ts";
 import { canonIp, mappedV4, reachV6 } from "./ipv6.ts";
 import { noteCrashLine } from "./crashReport.ts";
 import { AB_FILE_NAME, AB_SAVE_EVERY, AbTally, DEFAULT_ARM, MAPBEST_MIN_FREEZES, MAPBEST_Z, abSig, judgeMapBest, stableJson } from "./mapBest.ts";
@@ -123,12 +140,14 @@ import type { InputTiming, InputTimingOptions, TimingClient } from "./inputTimin
 import { AutoChat, mentions } from "./autoChat.ts";
 import { ChatBudget, mutedSeconds } from "./chatBudget.ts";
 import { writeJsonAtomic } from "./atomicWrite.ts";
-import { ANNOUNCE_EVERY_TICKS, ANNOUNCE_FILE_NAME, ANNOUNCE_RETRY_TICKS, Announcer, announceFileStore } from "./announce.ts";
+import { ANNOUNCE_COMPLAINT, ANNOUNCE_EVERY_TICKS, ANNOUNCE_FILE_NAME, ANNOUNCE_HOLD_MS, ANNOUNCE_PUBLIC_EVERY_MS, ANNOUNCE_PUBLIC_PAUSE_MS, ANNOUNCE_PUBLIC_TEXT, ANNOUNCE_RETRY_TICKS, ANNOUNCE_STOP_WINDOW_TICKS, Announcer, announceFileStore, whisperTarget } from "./announce.ts";
 export { writeJsonAtomic };
 import { holdLine } from "./chat.ts";
 import { parseDuelEnd, type DuelEnd } from "./duelLine.ts";
 import { EFFECT_WAIT_TICKS, KILL_COMMAND, KILL_COOLDOWN_TICKS, KillFallback, MAX_COMMANDS_PER_LIFE, isKillProtectionNotice } from "./killFallback.ts";
 import { bannedOrKicked, needsOfficialClient } from "./kickBan.ts";
+import { NetWatch } from "./netWatch.ts";
+import { SEARCH_MAX_MIN } from "./phone.ts";
 import { FALLBACK_CLIENT_VERSION, fallsBackOnDrop } from "./protocolFallback.ts";
 import { clanOnServer, nameOnServer } from "./server.ts";
 import { safeSkinName } from "./webAssets.ts";
@@ -313,12 +332,37 @@ const WB_OWNER_KEEPS_ENV = process.env.WB_OWNER_KEEPS === "1";
 
 const RACE_TEST_ENV = process.env.DDNET_AI_RACE === "1";
 
-const GORES_TEST_ENV = process.env.DDNET_AI_GORES === "1";
+const GORES_OFF_ENV = process.env.DDNET_AI_GORES === "0";
+
+const DDRACE_TEST_ENV = process.env.DDNET_AI_DDRACE === "1";
+
+const SOLO_RACE_ENV = process.env.DDNET_AI_SOLO_RACE === "1";
+
+export const DDRACE_SHOW_OTHERS = "/showothers 2";
+
+export const DDRACE_SHOW_OTHERS_OFF = "/showothers 0";
+const SHOW_OTHERS_REASK_MS = 3000;
+const SHOW_OTHERS_TRIES = 2;
+
+const SHOW_OTHERS_REFUSED = /^Showing players from other teams is disabled/u;
 
 const GORES_MIN_LAG = 10;
 const GORES_LEAD_ROOM = 6;
 const GORES_MAX_LAG = 40;
 const GORES_NEED_MS = 90_000;
+
+const DUO_MIN_LAG = 20;
+const DUO_DEFAULT_LAG = 40;
+
+export const DUO_MAX_LAG = 60;
+
+export function duoLeadOf(raw: unknown): number | null {
+  const v = typeof raw === "number" ? raw : typeof raw === "string" && /^\s*\d{1,3}\s*$/.test(raw) ? Number(raw) : Number.NaN;
+  return Number.isInteger(v) && v >= DUO_MIN_LAG && v <= DUO_MAX_LAG ? v : null;
+}
+
+const DUO_LEAD_ENV_RAW = process.env.DDNET_AI_DUO_LEAD;
+const DUO_LEAD_ENV = duoLeadOf(DUO_LEAD_ENV_RAW);
 
 const GORES_SAVE_MS = 10_000;
 
@@ -355,6 +399,24 @@ const GORES_RESTART_MAX_MS = 10 * 60_000;
 const GORES_START_CLEAR_PX = 96;
 const GORES_START_WAIT_TICKS = 750;
 const GORES_WAIT_STALE_TICKS = 25;
+
+const DDRACE_FIRST_RESTART_TICKS = 1;
+
+const DDRACE_HINT_HEAP_MB = 256;
+
+const DDRACE_HINT_MAX_MS = 600_000;
+
+const DDRACE_STUCK_NOTE_MS = 900_000;
+
+const SOLO_LONG_SEARCH_MS = 600_000;
+
+const DDRACE_HOLD_RESTART_TICKS = 150;
+
+const GORES_FINISH_WAIT_TICKS = 100;
+
+const DDRACE_HINT_TIMEOUT_WHY = "course search took too long";
+const DDRACE_HINT_YOUNG_MB = 48;
+const DDRACE_SECOND_RESTART_TICKS = 75;
 
 const TUNING_NOT_MOVEMENT: ReadonlySet<string> = new Set([
   "player_collision",
@@ -501,6 +563,35 @@ const WB_STRIP_PAD_Y = 3;
 const WB_ROLE_HOLD_TICKS = 100;
 
 const WB_ROLE_DEBOUNCE_TICKS = 25;
+
+function clockworkRefusal(col: Collision): string | null {
+  const unported = unportedOf(col);
+  if (unported.size > 0) return t("горес: на карте есть {what}: их нет в симуляторе, маршрут здесь не решается и не играется", { what: [...unported.keys()].map(unportedKind).join(", ") });
+
+  if (clockDependent(col)) {
+    const c = clockworkOf(col);
+    if ((c?.draggers.length ?? 0) > 0) return t("горес: драггеры этой карты выбирают, кого тянуть, по часам сервера: маршрут здесь не решается и не играется");
+
+    if ((c?.guns.length ?? 0) > 0) return t("горес: плазменные турели этой карты стреляют по часам сервера: маршрут здесь не решается и не играется");
+
+    if ((c?.bullets.length ?? 0) === 0 && (c?.lights.every((l) => l.steady) ?? true)) return t("горес: предметы этой карты ездят по часам сервера: маршрут здесь не решается и не играется");
+    return t("горес: лазеры или пули этой карты идут по часам сервера: маршрут здесь не решается и не играется");
+  }
+  return null;
+}
+
+function unportedKind(kind: string): string {
+  if (kind === "dragger") return t("драггеры");
+  if (kind === "plasma turret") return t("плазменные турели");
+  if (kind === "crazy shotgun") return t("безумные дробовики");
+  if (kind === "moving pickup") return t("движущиеся предметы");
+  if (kind === "weapon tele") return t("телепорты для выстрелов с несколькими выходами (сервер выбирает выход случайно)");
+  return kind;
+}
+
+function asDdrace(line: string): string {
+  return line.replace(/^(горес|gores)(?=[: ])/, "ddrace");
+}
 
 function onWbSpot(here: { tx: number; ty: number }, p: { tx: number; ty: number }): boolean {
   return Math.abs(here.tx - p.tx) <= 2 && Math.abs(here.ty - p.ty) <= 2;
@@ -822,9 +913,11 @@ export type BotStatus = {
 
   paths?: AutoStatus;
 
+  holdWhy?: "build" | "mate";
+
   goresSolve?: GoresSolveStatus;
 
-  panel?: { wbMode: "auto" | "left" | "right" | "off" | null; duelMode: "auto" | "on" | "off"; inDuel: boolean; spectating: boolean; pinnedTarget: string | null; home: boolean; tryName: string; duelScore?: { name: string; ours: number; theirs: number } | null; race?: boolean; raceTest?: boolean; raceMap?: boolean; gores?: boolean; goresTest?: boolean; goresMap?: boolean; tune?: { collision: boolean | null; hooking: boolean | null; differs: string[] }; announce?: boolean };
+  panel?: { wbMode: "auto" | "left" | "right" | "off" | null; duelMode: "auto" | "on" | "off"; inDuel: boolean; spectating: boolean; pinnedTarget: string | null; home: boolean; tryName: string; duelScore?: { name: string; ours: number; theirs: number } | null; race?: boolean; raceTest?: boolean; raceMap?: boolean; gores?: boolean; goresMap?: boolean; ddrace?: boolean; ddraceTest?: boolean; ddraceMap?: boolean; ddraceBuilding?: boolean; ddraceMate?: boolean; ddraceAsk?: boolean; ddraceSecond?: boolean; ddraceRisky?: boolean; ddraceSolo?: boolean; soloSwitch?: boolean; soloSearchMin?: number; soloSearchHold?: "limit" | "battery" | "off"; phone?: { battery?: number; charging: boolean; unrestricted: boolean | null; low: boolean }; ddraceTeamMap?: boolean; tune?: { collision: boolean | null; hooking: boolean | null; differs: string[] }; announce?: boolean };
   frozen: boolean;
   tick: number;
   stats: BotStats;
@@ -840,6 +933,16 @@ export type BotStatus = {
   ping?: number;
 
   pcCheck?: PcCheck;
+};
+
+export type TelemetryView = {
+  host: string;
+  port: number;
+  map: string | null;
+  gores: GoresStats | null;
+  duo: DuoStats | null;
+  race: { phase: string; ticks: number } | null;
+  names: string[];
 };
 
 type TwPlayerInfo = { local: number; client_id: number; team: number; score: number; latency: number };
@@ -915,6 +1018,8 @@ type TeeworldsModule = {
 const teeworlds = require("teeworlds") as TeeworldsModule;
 
 const DEFAULT_PROTOCOL_VERSION = 20010;
+
+const VERSION_DDNET_128_PLAYERS = 19000;
 const CLIENT_VERSION = { version: DEFAULT_PROTOCOL_VERSION, release_version: "20.1" };
 
 const CHAT_MIN_INTERVAL_MS = 2000;
@@ -922,6 +1027,14 @@ const JOIN_RETRY_MS = 3000;
 const COLLISION_RETRY_MS = 2000;
 const STATUS_INTERVAL_MS = 5000;
 const RECONNECT_MIN_MS = 1000;
+
+const NET_WATCH_TICK_MS = 500;
+const NET_GOODBYE_MS = 1000;
+
+export const NET_REPORT_MIN_MS = 10_000;
+
+export const BATTERY_LOW_PCT = 20;
+const PHONE_REPORT_FRESH_MS = 5 * 60_000;
 const RECONNECT_MAX_MS = 30000;
 
 export async function lookupServer(host: string): Promise<string> {
@@ -979,7 +1092,7 @@ const DEFAULT_CLIP_DIR = "runs/clips";
 
 const ORDER_MIN_INTERVAL_MS = 1000;
 
-const ORDER_EXCLUDED = new Set(["owner", "llm", "quit", "lang", "log", "help", "brain", "try", "nick", "clan", "skin", "edgeskip", "keepside", "hallgate", "wbretry", "weakwarm", "adaptive", "lagparity", "inputclock", "mapbest", "duocoop", "gores", "announce"]);
+const ORDER_EXCLUDED = new Set(["owner", "llm", "quit", "restart", "lang", "log", "help", "brain", "try", "nick", "clan", "skin", "edgeskip", "keepside", "hallgate", "wbretry", "weakwarm", "adaptive", "lagparity", "inputclock", "mapbest", "duocoop", "gores", "ddrace", "solorace", "searchlimit", "announce", "solvechat", "telemetry", "humanlike", "timing", "preinput", "pathfind"]);
 
 export interface CommandSpec {
   name: string;
@@ -999,9 +1112,12 @@ export interface CommandListItem {
   pool: string;
 }
 
-export function commandSpecs(t: Say, race = false, gores = false): CommandSpec[] {
+export function commandSpecs(t: Say, race = false, gores = false, ddrace = false, solo = false): CommandSpec[] {
   const c = (name: string, args: string, desc: string, words: string[] = [], pool: CommandSpec["pool"] = ""): CommandSpec => ({ name, args, desc, words, pool });
   const onOff = ["on", "off"];
+
+  const ddWhy = ddrace && solo ? t("ddrace: рейс-карта DDRace, один бот или со вторым ботом; вдвоём это бета") : solo ? t("ddrace: рейс-карта, бот проходит её один") : t("ddrace: рейс-карта DDRace со вторым ботом, бета");
+  const dd = (spec: CommandSpec): CommandSpec => (ddrace || solo ? { ...spec, args: `${spec.args}|ddrace`, desc: `${spec.desc} (${ddWhy})`, words: [...spec.words, "ddrace"] } : spec);
   return [
     c("stop", "", t("остановиться и стоять на месте")),
     c("go", "", t("снова играть")),
@@ -1013,28 +1129,32 @@ export function commandSpecs(t: Say, race = false, gores = false): CommandSpec[]
     c("home", "[x y|off]", t("отметить место, куда вернуться, когда не с кем драться"), ["off"]),
     c("wb", "[off|left|right|auto]", t("держать ВБ (Copy Love Box): auto берёт более пустую сторону и держит её"), ["off", "left", "right", "auto"]),
     c("duel", "[on|off|auto]", t("1 на 1: без ВБ и прогулок; auto включает, когда принятая дуэль началась"), ["on", "off", "auto"]),
-    gores
-      ? c(
-          "style",
-          race ? "default|wb|duel|race|gores" : "default|wb|duel|gores",
-          race ? t("способы играть, как в окне (race: гонка от старта до финиша, gores: проход gores-карты по готовому маршруту, тестовые)") : t("способы играть, как в окне (gores: проход gores-карты по готовому маршруту, тестовая)"),
-          race ? ["default", "wb", "duel", "race", "gores"] : ["default", "wb", "duel", "gores"],
-        )
-      : race
-      ? c("style", "default|wb|duel|race", t("способы играть, как в окне (race: гонка от старта до финиша, тестовая)"), ["default", "wb", "duel", "race"])
-      : c("style", "default|wb|duel", t("три способа играть, как в окне"), ["default", "wb", "duel"]),
+    dd(
+      gores
+        ? c(
+            "style",
+            race ? "default|wb|duel|race|gores" : "default|wb|duel|gores",
+            race ? t("способы играть, как в окне (race: гонка от старта до финиша, тестовая; gores: проход gores-карты по готовому маршруту)") : t("способы играть, как в окне (gores: проход gores-карты по готовому маршруту)"),
+            race ? ["default", "wb", "duel", "race", "gores"] : ["default", "wb", "duel", "gores"],
+          )
+        : race
+        ? c("style", "default|wb|duel|race", t("способы играть, как в окне (race: гонка от старта до финиша, тестовая)"), ["default", "wb", "duel", "race"])
+        : c("style", "default|wb|duel", ddrace ? t("способы играть, как в окне") : t("три способа играть, как в окне"), ["default", "wb", "duel"]),
+    ),
     c("clip", "[note]", t("сохранить последние 30 с в файл для разбора")),
     c("log", "on|off", t("показывать все отладочные строки или только строку состояния"), onOff),
-    gores
-      ? c(
-          "mode",
-          race ? "fight|passive|hold|race|gores" : "fight|passive|hold|gores",
-          race ? t("fight (по умолчанию), passive (не вступать в бой), hold (стоять), race (гонка) или gores (gores-карта; обе тестовые)") : t("fight (по умолчанию), passive (не вступать в бой), hold (стоять) или gores (gores-карта, тестовая)"),
-          race ? ["fight", "passive", "hold", "race", "gores"] : ["fight", "passive", "hold", "gores"],
-        )
-      : race
-      ? c("mode", "fight|passive|hold|race", t("fight (по умолчанию), passive (не вступать в бой), hold (стоять) или race (гонка, тестовая)"), ["fight", "passive", "hold", "race"])
-      : c("mode", "fight|passive|hold", t("fight (по умолчанию), passive (не вступать в бой) или hold (стоять)"), ["fight", "passive", "hold"]),
+    dd(
+      gores
+        ? c(
+            "mode",
+            race ? "fight|passive|hold|race|gores" : "fight|passive|hold|gores",
+            race ? t("fight (по умолчанию), passive (не вступать в бой), hold (стоять), race (гонка, тестовая) или gores (gores-карта)") : t("fight (по умолчанию), passive (не вступать в бой), hold (стоять) или gores (gores-карта)"),
+            race ? ["fight", "passive", "hold", "race", "gores"] : ["fight", "passive", "hold", "gores"],
+          )
+        : race
+        ? c("mode", "fight|passive|hold|race", t("fight (по умолчанию), passive (не вступать в бой), hold (стоять) или race (гонка, тестовая)"), ["fight", "passive", "hold", "race"])
+        : c("mode", "fight|passive|hold", t("fight (по умолчанию), passive (не вступать в бой) или hold (стоять)"), ["fight", "passive", "hold"]),
+    ),
     c("try", "<name>|off|auto", t("включить кандидата настройки планировщика на ходу"), [...Object.keys(TRY_SETTINGS), "off", "auto"]),
     c("target", "<nick>", t("драться только с этим игроком, '!target -' снимает (со вторым ботом: с обоими; !d target <nick> только со вторым)"), ["-"], "nick"),
     c("target1", "<nick>", t("то же, но только для первого бота"), ["-"], "nick"),
@@ -1068,8 +1188,15 @@ export function commandSpecs(t: Say, race = false, gores = false): CommandSpec[]
     c("inputclock", "on|off", t("тест (по умолчанию выключено): пинг по ответам сервера — тик, на который сервер взял каждый ввод, точная задержка каждого решения без нажатий"), onOff),
     c("mapbest", "on|off", t("тест (по умолчанию выключено): начинать карту с пробной настройки (!try), которая на этой карте явно лучше настроек по умолчанию"), onOff),
     c("duocoop", "on|off", t("тест (по умолчанию выключено): два бота держат разные стороны ВБ"), onOff),
-    c("gores", "on|off", t("тест (по умолчанию выключено): проходить gores-карту от старта до финиша по заранее решённому маршруту"), onOff),
-    c("announce", "on|off", t("по умолчанию включено: раз в 3 минуты писать одному игроку в личку, что это бот и где его скачать (каждому один раз)"), onOff),
+    c("gores", "on|off", t("режим gores (по умолчанию включён): решать маршрут gores-карты заранее в фоне и проходить её от старта до финиша; !style gores выбирает его"), onOff),
+
+    ...(ddrace ? [c("ddrace", "on|off", t("бета (по умолчанию включено): рейс с дамми, бот и второй бот проходят командную карту вдвоём; !style ddrace выбирает его"), onOff)] : []),
+
+    c("solorace", "on|off", t("соло-рейс (по умолчанию включён): один бот проходит рейс-карту от старта до финиша, второй бот не нужен; включённый, его выбирает кнопка «Рейс» на странице"), onOff),
+
+    c("searchlimit", "<min>|off|more", t("соло-рейс: сколько минут искать маршрут карты за один заход на неё (0: не искать, только готовые маршруты; off: без лимита, так по умолчанию на ПК; на телефоне по умолчанию 10; more: искать ещё на этой карте, когда поиск остановлен)"), ["off", "0", "5", "10", "30", "more"]),
+    c("announce", "on|off", t("по умолчанию включено: раз в минуту писать одному игроку в личку, что это бот и где его скачать (каждому один раз)"), onOff),
+    c("solvechat", "on|off", t("по умолчанию выключено: пока бот ищет маршрут карты, коротко писать об этом в игровой чат (в начале, на 25/50/75% и когда маршрут найден, не чаще раза в минуту)"), onOff),
     c("nick", "<name>", t("сменить ник на ходу (сервер принимает смену раз в 5 с)")),
     c("clan", "<tag|->", t("сменить клан на ходу")),
     c("skin", "<name>", t("сменить скин на ходу")),
@@ -1077,18 +1204,20 @@ export function commandSpecs(t: Say, race = false, gores = false): CommandSpec[]
     c("llm", "on|off", t("языковая модель читает приказы, которые бот не понял сам (бесплатный LLM7, если settings.json не называет другую)"), onOff),
     c("say", "<text>", t("сказать это в игровой чат")),
     c("quit", "", t("отключиться и выйти")),
+    c("telemetry", "on|off|newid", t("анонимная статистика для автора (по умолчанию включена): off выключает, newid даёт новый случайный id"), ["on", "off", "newid"]),
+    c("restart", "", t("перезапустить бота с настройками из settings.json (сервер, второй бот и всё, что читается при запуске)")),
     c("help", "", t("этот список")),
   ];
 }
 
-function helpText(t: Say, race = false, gores = false): string {
+function helpText(t: Say, race = false, gores = false, ddrace = false, solo = false): string {
   const lines = [
     ORIGIN_HELP_LINE,
     "",
     `  ${t("писать что угодно")}`.padEnd(26) + ` ${t("уйдёт в игровой чат от имени бота")}`,
     "",
   ];
-  for (const s of commandSpecs(t, race, gores)) {
+  for (const s of commandSpecs(t, race, gores, ddrace, solo)) {
     const usage = `!${s.name}${s.args === "" ? "" : ` ${s.args}`}`;
     lines.push(`  ${usage.length >= 24 ? `${usage}  ` : usage.padEnd(24)} ${s.desc}`);
   }
@@ -1136,6 +1265,11 @@ export const IDENTITY_CLAN_BYTES = 11;
 
 export const INFO_CHANGE_DELAY_MS = 5000;
 
+export const NICK_BACK_MS = 10_000;
+export const NICK_BACK_AFTER_FINISH_MS = 3000;
+
+export const NICK_GHOST_MS = 150_000;
+
 export type BotConfig = {
   host: string;
   port: number;
@@ -1168,9 +1302,15 @@ export type BotConfig = {
 
   gores?: boolean;
 
+  ddrace?: boolean;
+
+  soloRace?: boolean;
+
   announce?: boolean;
 
   announceSeen?: boolean;
+
+  solveChat?: boolean;
 
   wbSideRetry?: boolean;
 
@@ -1184,6 +1324,12 @@ export type BotConfig = {
   mapBest?: boolean;
 
   duoCoop?: boolean;
+
+  ddraceTeamLock?: boolean;
+
+  duoLead?: number | string;
+
+  duoMainRole?: string;
 
   preInput?: boolean;
 
@@ -1213,6 +1359,14 @@ export type BotConfig = {
   goresDir?: string;
 
   goresPolish?: boolean;
+
+  goresFaster?: boolean;
+
+  raceHintAsk?: boolean;
+
+  soloSearchBudgetMs?: number;
+
+  netWatch?: boolean;
 
   goresPack?: boolean;
 
@@ -1361,6 +1515,15 @@ export function firePressed(prev: PlayerInput, cur: PlayerInput): boolean {
 
 let goresFloatBots = 0;
 
+function raceHintOf(m: unknown): RaceHint {
+  if (typeof m !== "object" || m === null) return { has: false, why: "no answer" };
+  const o = m as { has?: unknown; why?: unknown; course?: { course?: { path?: unknown; width?: unknown }; kinds?: unknown } };
+  if (o.has === true && Array.isArray(o.course?.course?.path) && typeof o.course?.course?.width === "number" && o.course?.kinds instanceof Uint8Array) return o as RaceHint;
+  return { has: false, why: typeof o.why === "string" ? o.why : "no answer" };
+}
+
+type DdracePanel = { ddraceMap: boolean; ddraceBuilding: boolean; ddraceMate: boolean; ddraceAsk: boolean; ddraceSecond: boolean; ddraceRisky: boolean };
+
 export class DdnetBot {
   readonly stats: BotStats = { ticks: 0, kills: 0, deaths: 0, selfKills: 0, clips: 0, hammerFires: 0, hooksFired: 0, disconnects: 0, errors: 0, blocks: 0, blockedBy: 0 };
 
@@ -1409,11 +1572,20 @@ export class DdnetBot {
   private readonly rng = new Rng((Date.now() ^ process.pid) >>> 0);
   private reconnectDelayMs = RECONNECT_MIN_MS;
 
+  private lastNetReportMs = 0;
+  private lastNetResetMs = 0;
+
   private proxyRemoteDns = false;
   private remoteName: string | null = null;
 
   private ipv6Ready: boolean | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+
+  private netWatch: NetWatch | null = null;
+  private netWatchTimer: ReturnType<typeof setInterval> | undefined;
+  private netChanging = false;
+
+  private phoneInfo: { battery: number | null; charging: boolean; unrestricted: boolean | null; at: number } | null = null;
   private lastChatMs = 0;
 
   private readonly chatBudget = new ChatBudget();
@@ -1560,11 +1732,67 @@ export class DdnetBot {
 
   private goresOn = false;
   private goresGaveUpSaid = false;
+
+  private goresCutSaid = -1;
   private goresNoMapSaid = false;
   private gores: GoresDriver | null = null;
   private goresHost: GoresSolveHost | null = null;
 
   private goresSrc: { col: Collision; source: CourseSource | null; float: boolean } | null = null;
+
+  private goresHint: { col: Collision; has: boolean | null; worker: Worker | null } | null = null;
+
+  private goresHintKnown: { key: string; has: boolean } | null = null;
+
+  private ddraceOn = false;
+
+  private ddraceHint: { col: Collision; key: string; solo?: true; map: string; started: number; maxMs: number; answer: RaceHint | null; worker: Worker | null } | null = null;
+  private ddraceHintKnown: { key: string; answer: RaceHint } | null = null;
+
+  private ddraceHintKnownSolo: { key: string; answer: RaceHint } | null = null;
+  private ddraceSrc: { col: Collision; source: CourseSource; float: boolean; solo: boolean } | null = null;
+
+  private ddraceBuildSaid = false;
+
+  private ddraceStuckSaid = false;
+
+  private ddraceRiskSaid = false;
+  private ddraceNoMapSaid = false;
+  private ddracePartnerGone = false;
+
+  private soloMateSaid = false;
+
+  private soloTeamSaid = false;
+
+  private goresFinish: { at: number; bot: number } | null = null;
+  private goresServerFinish: { at: number; ticks: number } | null = null;
+
+  private ddracePartnerGoneTick = 0;
+
+  private ddraceHold: { why: "build" | "mate"; tick: number } | null = null;
+
+  private ddraceRelayed = false;
+
+  private showOthers: { at: number; tries: number; refused: boolean } | null = null;
+
+  private showAll: "wait" | "due" | "sent" = "wait";
+
+  private duo: DuoDriver | null = null;
+  private duoLiteral = false;
+
+  private firesTape = false;
+  private duoNoTimingSaid = false;
+
+  private duoGaveUpSaid = false;
+
+  private team: DdraceTeam | null = null;
+
+  private teamLeave: DdraceTeam | null = null;
+  private teamsState: number[] | null = null;
+
+  onDuo: ((m: DuoMsg) => void) | null = null;
+
+  onDdrace: ((on: boolean) => void) | null = null;
 
   private goresKey = "";
   private goresGiven = false;
@@ -1578,6 +1806,8 @@ export class DdnetBot {
   private goresRestartWait = GORES_RESTART_MS;
 
   private goresFileSeenMs = 0;
+
+  private goresMismatchSaid = "";
   private goresOwnSolve = false;
 
   private goresWrote: { at: number; size: number; complete: boolean; bestTicks: number; sections: number } | null = null;
@@ -1591,6 +1821,18 @@ export class DdnetBot {
   private goresPolishMs = 0;
   private goresDoneSeen = false;
   private goresFailSaid = false;
+
+  private goresRungSaid = "";
+
+  private soloSearchBaseMs = 0;
+  private soloSearchLastMs = 0;
+  private soloSearchSpent = false;
+
+  private soloSearchKey = "";
+
+  private readonly solveLog = new SolveNewsTimer(LOG_NEWS);
+  private readonly solveChat = new SolveNewsTimer(CHAT_NEWS);
+  private solveNewsAt = 0;
 
   private goresTicks = 0;
   private goresBetter: MapSolution | null = null;
@@ -1804,6 +2046,8 @@ export class DdnetBot {
 
     if (!patchHuffman()) this.log("could not bound the huffman decoder; a malformed packet may still be fatal");
     if (!patchRedirect()) this.log("could not teach the network library server redirects");
+    if (!patchMapParse()) this.log("could not guard the network library's map parser; a server with a broken map may still crash the bot");
+    if (!patchMapSize()) this.log("could not bound the network library's map download; a server may fill the memory with a never-ending map");
     if (!patchAlerts()) this.log("could not teach the network library server and moderator alerts; they will not be shown");
     if (!patchTuneParams()) this.log("could not teach the network library the server's tuning; the gores style will not know its physics");
     if (!patchSnapshotDecoder()) this.log("could not replace the network library's snapshot decoder; a slow PC may fall behind for good");
@@ -1813,7 +2057,8 @@ export class DdnetBot {
       this.stats.errors++;
 
       if (isMapDownloadError(message)) {
-        this.emit("event", t("карта скачалась с ошибкой (плохая связь): переподключается"));
+
+        this.emit("event", /over the size/.test(message) ? t("сервер прислал карту больше объявленного размера: переподключается") : t("карта скачалась с ошибкой (плохая связь): переподключается"));
         const c = this.client;
         if (c !== undefined && c !== null) void c.Disconnect().catch(() => {});
         return;
@@ -1897,6 +2142,11 @@ export class DdnetBot {
     client.on("snapshot", () => this.queueSnapshot());
     client.on("kill", (kill) => this.onKill(kill));
     client.on("message", (msg) => this.onMessage(msg));
+    (client as unknown as { on(e: "teams", fn: (teams: number[]) => void): void }).on("teams", (teams) => {
+      this.teamsState = teams;
+      this.team?.setTeams(teams);
+      this.teamLeave?.setTeams(teams);
+    });
     client.on("map_change", (change) => this.onMapChange(change));
     return new Promise((resolve, reject) => {
       this.startWaiter = { resolve, reject };
@@ -1910,9 +2160,12 @@ export class DdnetBot {
     this.saveRoutes(true);
     this.libBuilder?.cancel();
     this.dropGores();
+    this.stopGoresHint();
+    this.stopDdraceHint();
 
     this.goresFloat(false);
     this.stopping = true;
+    this.netWatchStop();
     if (this.serverWatch !== null) clearInterval(this.serverWatch);
     this.serverWatch = null;
     this.netGuard?.uninstall();
@@ -1926,6 +2179,10 @@ export class DdnetBot {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
     }
+
+    const waiter = this.startWaiter;
+    this.startWaiter = undefined;
+    waiter?.resolve();
     const client = this.client;
     if (!client) return;
 
@@ -1937,6 +2194,16 @@ export class DdnetBot {
       await Promise.race([client.Disconnect(), timeout]);
       if (timer) clearTimeout(timer);
     }
+
+    const lib = client as unknown as { clearAllIntervals?: () => void; socket?: { removeAllListeners?: (e: string) => void; close?: () => void } };
+    lib.clearAllIntervals?.();
+    try {
+      lib.socket?.removeAllListeners?.("message");
+      lib.socket?.close?.();
+    } catch {
+
+    }
+    lib.socket = undefined;
     if (this.timing !== null && (this.timing.on || this.timing.failures > 0)) this.log(this.timing.summary());
     const lagLine = this.timing?.lagSummary() ?? null;
     if (lagLine !== null) this.log(lagLine);
@@ -1976,6 +2243,36 @@ export class DdnetBot {
 
   onQuitRequested(fn: () => void): void {
     this.quitRequested = fn;
+  }
+
+  private restartRequested: (() => string) | null = null;
+
+  onRestartRequested(fn: () => string): void {
+    this.restartRequested = fn;
+  }
+
+  telemetryCommand: ((arg: string) => string) | null = null;
+
+  onCaughtError: ((err: unknown) => void) | null = null;
+
+  telemetryView(): TelemetryView {
+    const cards = this.client?.SnapshotUnpacker?.AllObjClientInfo;
+    const names: string[] = [];
+    if (Array.isArray(cards)) for (const c of cards) for (const s of [c?.name, c?.clan, c?.skin]) if (typeof s === "string" && s !== "") names.push(s);
+    return {
+      host: this.cfg.host,
+      port: this.cfg.port,
+
+      map: this.client?.map?.map_name ?? this.client?.lastMapDetails?.map_name ?? null,
+      gores: this.gores?.stats ?? null,
+      duo: this.duo?.stats ?? null,
+      race: this.race === null ? null : { phase: this.race.phase, ticks: this.race.clock.time },
+      names,
+    };
+  }
+
+  identityNow(): { name: string; clan: string; skin: string } {
+    return { name: this.cfg.name, clan: this.cfg.clan ?? "", skin: this.cfg.skin ?? "default" };
   }
 
   private switchRequested: (() => void) | null = null;
@@ -2109,13 +2406,14 @@ export class DdnetBot {
       name: this.cfg.name,
       targetName: this.targetId >= 0 ? this.nameOfLive(this.targetId) : null,
       targetDist: self && target ? Math.round(vdistance(self.pos, target.pos)) : null,
-      walk: this.goresOn && this.goresWaiting() && this.nav === null ? t("горес: жду, пока второй бот уйдёт со старта") : this.raceOn && this.race !== null && this.nav === null ? this.race.doing(self ?? null) : this.goresOn && this.gores !== null && this.nav === null ? this.gores.doing(self ?? null) : this.nav === null ? null : this.follow !== null && this.follow.waiting ? `goto ${this.follow.name.slice(0, 12)} …` : this.nav.brief(self ?? null, this.follow?.name.slice(0, 12)),
+      walk: this.goresOn && this.ddraceHolding() !== null && this.nav === null ? this.ddraceHolding() : this.goresOn && this.goresWaiting() && this.nav === null ? this.styled(t("горес: жду, пока второй бот уйдёт со старта")) : this.raceOn && this.race !== null && this.nav === null ? this.race.doing(self ?? null) : this.goresOn && this.duo !== null && this.nav === null ? this.styled(this.duo.doing(self ?? null)) : this.goresOn && this.gores !== null && this.nav === null ? this.goresWalk(this.gores, self ?? null) : this.nav === null ? null : this.follow !== null && this.follow.waiting ? `goto ${this.follow.name.slice(0, 12)} …` : this.nav.brief(self ?? null, this.follow?.name.slice(0, 12)),
       offlineReason: this.phase === "online" ? "" : this.lastDisconnect,
       noReconnect: this.noReconnect,
       pcCheck: { ranHere: this.pcCheck.ranHere, fakeFiles: [...this.pcCheck.fakeFiles] },
       wb: this.wbHolding() !== null && this.wbChooser.side !== null ? `WB ${this.wbChooser.side}` : null,
       ...(this.libBuilder !== null && this.libBuilder.status().state !== "off" ? { paths: this.libBuilder.status() } : {}),
-      ...(this.goresHost !== null && this.goresHost.status().state !== "off" ? { goresSolve: this.goresHost.status() } : {}),
+      ...(this.goresHost !== null && this.goresHost.state !== "off" ? { goresSolve: this.solveStatus(this.goresHost) } : {}),
+      ...(this.ddraceHolding() !== null && this.ddraceHold !== null ? { holdWhy: this.ddraceHold.why } : {}),
       panel: {
         wbMode: this.wbDef === null ? null : this.wbMode,
         duelMode: this.duelMode,
@@ -2129,10 +2427,21 @@ export class DdnetBot {
         raceTest: this.raceAllowed(),
 
         raceMap: this.raceAllowed() && this.collisionReady && raceMapLikely(this.world.collision, this.wbDef !== null),
-        gores: this.goresOn,
-        goresTest: this.goresAllowed(),
+        gores: this.goresOn && !this.ddraceOn,
 
-        goresMap: this.goresAllowed() && this.collisionReady && this.goresSourceOf(this.world.collision) !== null,
+        ddrace: this.ddraceOn,
+        ddraceTest: this.raceStyleAllowed(),
+        ...this.ddracePanel(),
+
+        ...(this.soloSwitch() ? { soloSwitch: true } : {}),
+
+        ...(this.cfg.soloSearchBudgetMs === undefined ? {} : { soloSearchMin: Math.round(this.cfg.soloSearchBudgetMs / 60_000) }),
+
+        ...((hold) => (hold === null ? {} : { soloSearchHold: hold }))(this.soloSearchHold()),
+
+        ...(this.phoneInfo === null ? {} : { phone: { ...(this.phoneInfo.battery === null ? {} : { battery: this.phoneInfo.battery }), charging: this.phoneInfo.charging, unrestricted: this.phoneInfo.unrestricted, low: this.batteryLow() } }),
+
+        goresMap: this.goresAllowed() && this.collisionReady && this.goresMapHint(this.world.collision),
 
         tune: { collision: this.tuneFlag("player_collision"), hooking: this.tuneFlag("player_hooking"), differs: this.tuningDiffers() },
       },
@@ -2190,6 +2499,8 @@ export class DdnetBot {
   private maybeAnswerAccusation(msg: TwMessage): void {
     if (this.cfg.brushOff !== true) return;
     if (!ACCUSATION.test(msg.message)) return;
+
+    if (!Number.isInteger(msg.client_id) || msg.client_id < 0 || msg.client_id > 255) return;
     const now = Date.now();
     const last = this.lastReplyMs.get(msg.client_id) ?? 0;
     if (now - last < REPLY_COOLDOWN_MS) return;
@@ -2210,6 +2521,10 @@ export class DdnetBot {
     if (this.world.tick > 0) this.log(`server game tick restarted (${this.world.tick} -> ${newTick}); clearing tick-keyed state`);
     this.lastKillTick = -Infinity;
     this.routeKillTick = -1_000_000;
+
+    this.lifeClock.reset();
+    this.lifeClockAt = null;
+    this.lifeClockWatched = false;
     this.lastOwnerKillTick = -1_000_000;
 
     this.killFb.reset();
@@ -2341,13 +2656,14 @@ export class DdnetBot {
     const arg = rest.join(" ");
     switch (cmd.toLowerCase()) {
       case "help":
-        return helpText(t, this.raceAllowed(), this.goresAllowed());
+        return helpText(t, this.raceAllowed(), this.goresAllowed(), this.ddraceAllowed(), this.soloSwitch());
       case "mode": {
         const want = arg.toLowerCase();
-        const raceWord = (this.raceAllowed() ? " | race" : "") + (this.goresAllowed() ? " | gores" : "");
-        if (want === "" ) return `mode: ${this.raceOn ? (this.acting ? "race" : "race (held)") : this.goresOn ? (this.acting ? "gores" : "gores (held)") : this.mode} (fight | passive | hold${raceWord})`;
+        const raceWord = (this.raceAllowed() ? " | race" : "") + (this.goresAllowed() ? " | gores" : "") + (this.raceStyleAllowed() ? " | ddrace" : "");
+        if (want === "" ) return `mode: ${this.raceOn ? (this.acting ? "race" : "race (held)") : this.goresOn ? (this.acting ? this.goresWord() : `${this.goresWord()} (held)`) : this.mode} (fight | passive | hold${raceWord})`;
         if (want === "race") return this.raceCommand(true);
         if (want === "gores") return this.goresCommand(true);
+        if (want === "ddrace") return this.goresCommand(true, true);
         if (want !== "fight" && want !== "passive" && want !== "hold") return `!mode fight | passive | hold${raceWord}`;
 
         const raced = (this.raceOn && want !== "hold" ? `${this.raceCommand(false)}; ` : "") + (this.goresOn && want !== "hold" ? `${this.goresCommand(false)}; ` : "");
@@ -2633,18 +2949,78 @@ export class DdnetBot {
 
       case "gores": {
         const want = arg.trim().toLowerCase();
-        const state = (): string => `gores (test): ${this.goresAllowed() ? "on" : "off"} -- !style gores solves a gores map ahead on a thread and runs it from the start to the finish`;
+        const state = (): string => `gores: ${this.goresAllowed() ? "on" : "off"} -- !style gores solves a gores map ahead on a thread and runs it from the start to the finish`;
         if (want === "") return `${state()}; !gores on | off`;
         if (want !== "on" && want !== "off") return "!gores on | off";
         this.cfg.gores = want === "on";
-        this.saveSetting("gores", want === "on" ? "on" : undefined);
-        const ended = want === "off" && this.goresOn ? `${this.goresCommand(false)}; ` : "";
+
+        this.saveSetting("goresMode", want === "off" ? "off" : undefined);
+
+        const ended = want === "off" && this.goresOn && !this.ddraceOn ? `${this.goresCommand(false)}; ` : "";
         return `${ended}${state()}`;
+      }
+
+      case "ddrace": {
+        const want = arg.trim().toLowerCase();
+        const state = (): string => `ddrace (beta): ${this.ddraceAllowed() ? "on" : "off"} -- !style ddrace: the bot and the second bot finish a team map together (shipped routes: Apex, Catharsis)`;
+        if (want === "") return `${state()}; !ddrace on | off`;
+        if (want !== "on" && want !== "off") return "!ddrace on | off";
+
+        if (this.soloSwitch()) return this.soloRaceFlip(() => {
+          this.cfg.ddrace = want === "on";
+          this.saveSetting("ddrace", want === "off" ? "off" : undefined);
+        }, state);
+        this.cfg.ddrace = want === "on";
+        this.saveSetting("ddrace", want === "off" ? "off" : undefined);
+        if (want === "on") return state();
+        const ended = this.goresOn && this.ddraceOn ? `${this.goresCommand(false)}; ` : "";
+        this.stopDdraceHint();
+        return `${ended}${state()}`;
+      }
+
+      case "solorace": {
+        const want = arg.trim().toLowerCase();
+        const state = (): string => `solo race: ${this.soloSwitch() ? "on" : "off"} -- !style ddrace or the page's Race button: the bot alone runs a race map from the start to the finish${this.cfg.second === true ? " (never the second bot: the first bot's alone)" : ""}`;
+        if (want === "") return `${state()}; !solorace on | off`;
+        if (want !== "on" && want !== "off") return "!solorace on | off";
+        if (this.cfg.second === true) return state();
+        return this.soloRaceFlip(() => {
+          this.cfg.soloRace = want === "on";
+          this.saveSetting("soloRace", want === "off" ? "off" : undefined);
+        }, state);
+      }
+
+      case "searchlimit": {
+        const want = arg.trim().toLowerCase();
+        const state = (): string => {
+          const b = this.cfg.soloSearchBudgetMs;
+          return `solo race search limit: ${b === undefined ? "off (no limit)" : b <= 0 ? "0 (no search: only routes that are ready)" : `${Math.round(b / 60_000)} min of search on one visit of a map`}`;
+        };
+        if (want === "") return `${state()}; !searchlimit <minutes> | off | more`;
+
+        if (want === "more") return this.soloSearchMore();
+        const min = want === "off" ? -1 : /^[0-9]{1,4}$/.test(want) ? Number(want) : NaN;
+        if (!Number.isFinite(min) || min > SEARCH_MAX_MIN) return `!searchlimit <minutes, 0 to ${SEARCH_MAX_MIN}> | off | more`;
+        if (this.cfg.second === true) return state();
+        this.cfg.soloSearchBudgetMs = min < 0 ? undefined : min * 60_000;
+        this.saveSetting("soloSearchMin", min < 0 ? "off" : min);
+
+        return `${state()}${min !== 0 && this.soloSearchHold() !== null ? "; the search of this map stays stopped on this visit: !searchlimit more starts it again" : ""}`;
+      }
+
+      case "solvechat": {
+        const want = arg.trim().toLowerCase();
+        const state = (): string => `solve chat: ${this.cfg.solveChat === true ? "on" : "off"} -- while a map's route is searched, a short line in the game chat at the start, at 25/50/75% and when it is found (one a minute at most)${this.cfg.second === true ? " (never said by the second bot: the first bot's alone)" : ""}`;
+        if (want === "") return `${state()}; !solvechat on | off`;
+        if (want !== "on" && want !== "off") return "!solvechat on | off";
+        this.cfg.solveChat = want === "on";
+        this.saveSetting("solveChat", want === "on" ? "on" : undefined);
+        return state();
       }
 
       case "announce": {
         const want = arg.trim().toLowerCase();
-        const state = (): string => `announce: ${this.announceOn ? "on" : "off"} -- every 3 minutes one whisper to one player: this is a bot, where to download it (each player once; "stop" ends it)`;
+        const state = (): string => `announce: ${this.announceOn ? "on" : "off"} -- every minute one whisper to one player: this is a bot, where to download it (each player once; "stop" ends it)`;
         if (want === "") return `${state()}; !announce on | off`;
         if (want !== "on" && want !== "off") return "!announce on | off";
         this.cfg.announce = want === "on";
@@ -2798,10 +3174,11 @@ export class DdnetBot {
 
       case "style": {
         const want = arg.trim().toLowerCase();
-        if (want === "") return `style: ${this.raceOn ? (this.acting ? "race" : "race (held)") : this.goresOn ? (this.acting ? "gores" : "gores (held)") : this.duelNow() ? "duel" : this.wbDef !== null && this.wbMode !== "off" ? "wb" : "default"}`;
+        if (want === "") return `style: ${this.raceOn ? (this.acting ? "race" : "race (held)") : this.goresOn ? (this.acting ? this.goresWord() : `${this.goresWord()} (held)`) : this.duelNow() ? "duel" : this.wbDef !== null && this.wbMode !== "off" ? "wb" : "default"}`;
         if (want === "race") return this.raceCommand(true);
         if (want === "gores") return this.goresCommand(true);
-        if (want !== "duel" && want !== "wb" && want !== "default") return `!style default | wb | duel${this.raceAllowed() ? " | race" : ""}${this.goresAllowed() ? " | gores" : ""}`;
+        if (want === "ddrace") return this.goresCommand(true, true);
+        if (want !== "duel" && want !== "wb" && want !== "default") return `!style default | wb | duel${this.raceAllowed() ? " | race" : ""}${this.goresAllowed() ? " | gores" : ""}${this.raceStyleAllowed() ? " | ddrace" : ""}`;
 
         const raced = (this.raceOn ? `${this.raceCommand(false)}; ` : "") + (this.goresOn ? `${this.goresCommand(false)}; ` : "");
         if (raced !== "") return `${raced}${this.handleConsole(`!style ${want}`)}`;
@@ -2848,6 +3225,15 @@ export class DdnetBot {
         if (this.quitRequested !== null) this.quitRequested();
         else void this.stop();
         return "disconnecting";
+      case "telemetry":
+
+        if (this.cfg.second === true || this.telemetryCommand === null) return t("телеметрия здесь не работает: она у первого бота (!telemetry в его консоли)");
+        return this.telemetryCommand(arg);
+      case "restart":
+
+        if (this.cfg.second === true) return t("у второго бота нет своего перезапуска: !restart перезапускает всю программу, оба бота");
+        if (this.restartRequested === null) return t("перезапуск здесь не поддерживается: закрой бота и запусти снова");
+        return this.restartRequested();
       default:
         return `unknown command '${cmd}' -- try !help`;
     }
@@ -3191,7 +3577,7 @@ export class DdnetBot {
     const def = this.wbDef;
     if (!this.collisionReady || !this.walkerMode) return;
     const col = this.world.collision;
-    prepareWalks(this.mapName(), col, [...(def === null ? [] : wbSides(def).flatMap((s) => sideDef(def, s).spots)), ...autoSpotsUsed(this.mapName(), col)]);
+    prepareWalks(this.mapName(), col, [...(def === null ? [] : wbSides(def).flatMap((s) => sideDef(def, s).spots)), ...autoSpotsUsed(this.mapName(), col)], def?.crossings ?? []);
   }
 
   private routesFile(map: string): string {
@@ -3261,6 +3647,9 @@ export class DdnetBot {
     const nav = this.nav;
     if (nav === null) return;
     nav.crossBudgetMs = this.navBudgetMs;
+
+    const lagNow = this.lag.summary();
+    nav.starved = lagNow.skipped >= 2 || lagNow.hint;
     const want = nav.step(
       self,
       this.world.tick,
@@ -3368,8 +3757,57 @@ export class DdnetBot {
     this.applyInput(client, r.input, self.activeWeapon, "nav");
   }
 
+  private goresWord(): string {
+    return this.ddraceOn ? "ddrace" : "gores";
+  }
+
+  private styled(line: string): string {
+    return this.ddraceOn ? line.replace(/^(горес|gores)(?=[: ])/, "ddrace") : line;
+  }
+
   goresAllowed(): boolean {
-    return this.cfg.gores ?? GORES_TEST_ENV;
+    return this.cfg.gores ?? !GORES_OFF_ENV;
+  }
+
+  private goresMapHint(col: Collision): boolean {
+
+    if (clockworkRefusal(col) !== null) return false;
+    if (this.goresSrc !== null && this.goresSrc.col === col) return this.goresSrc.source !== null;
+    const h = this.goresHint;
+    if (h !== null && h.col === col) return h.has === true;
+    this.stopGoresHint();
+    const key = mapKeyOf(col, null);
+    const known = this.goresHintKnown;
+    if (known !== null && known.key === key) {
+      this.goresHint = { col, has: known.has, worker: null };
+      return known.has;
+    }
+    const hint: { col: Collision; has: boolean | null; worker: Worker | null } = { col, has: null, worker: null };
+    this.goresHint = hint;
+    try {
+      const w = new Worker(new URL("./goresHintThread.ts", import.meta.url), { workerData: col.snapshot(), resourceLimits: { maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 48 } });
+      w.unref();
+      hint.worker = w;
+      w.once("message", (m: unknown) => {
+        if (this.goresHint === hint) hint.has = m === true;
+        this.goresHintKnown = { key, has: m === true };
+        hint.worker = null;
+        void w.terminate();
+      });
+      w.once("error", () => {
+        if (this.goresHint === hint) hint.has = false;
+        hint.worker = null;
+      });
+    } catch {
+      hint.has = false;
+    }
+    return false;
+  }
+
+  private stopGoresHint(): void {
+    const w = this.goresHint?.worker;
+    if (w !== undefined && w !== null) void w.terminate();
+    this.goresHint = null;
   }
 
   private goresSourceOf(col: Collision): CourseSource | null {
@@ -3379,6 +3817,295 @@ export class DdnetBot {
       this.goresSrc = { col, source: src === null ? null : withSpawnRebuilt(col, src), float: true };
     }
     return this.goresSrc.source;
+  }
+
+  ddraceAllowed(): boolean {
+    return this.cfg.ddrace ?? DDRACE_TEST_ENV;
+  }
+
+  private soloRace(): boolean {
+    return this.soloSwitch() && !this.duoFirst();
+  }
+
+  private soloSwitch(): boolean {
+    return this.cfg.second !== true && (this.cfg.soloRace ?? SOLO_RACE_ENV);
+  }
+
+  private raceStyleAllowed(): boolean {
+    return this.ddraceAllowed() || this.soloSwitch();
+  }
+
+  private duoFirst(): boolean {
+    if (!this.ddraceAllowed() || this.partnerName === "" || !this.collisionReady) return false;
+    return this.duoRouteThere(this.world.collision);
+  }
+
+  private duoRouteOf: { col: Collision; there: boolean } | null = null;
+  private duoRouteThere(col: Collision): boolean {
+    if (this.duoRouteOf?.col !== col) {
+      const dir = this.goresDir();
+      const there = dir !== null && clockworkRefusal(col) === null && rulesRefusal(col, "duo") === null && (this.shippedDuoFile(col) || existsSync(join(dir, `${mapKeyOf(col, null, "duo")}.json`)));
+      this.duoRouteOf = { col, there };
+    }
+    return this.duoRouteOf.there;
+  }
+
+  private shippedDuoFile(col: Collision): boolean {
+    return existsSync(join(SHIPPED_DUO_DIR, `${mapKeyOf(col, null, "duo")}.json`));
+  }
+
+  private soloTeamWhy: { col: Collision; duo: boolean; why: string | null } | null = null;
+  private soloTeamRefusal(col: Collision): string | null {
+    if (col.svTeam !== 2) return null;
+
+    const duo = this.ddraceAllowed();
+    if (this.soloTeamWhy?.col !== col || this.soloTeamWhy.duo !== duo) {
+      const why = t("ddrace: эта карта требует команду минимум из двух (sv_team 2): один бот здесь не стартует, соло-рейс для неё не подходит");
+      const more = duo ? t("для неё есть готовый маршрут на двоих: включи второго бота") : t("для неё есть готовый маршрут на двоих: включи «Рейс с дамми (бета)» и второго бота");
+      this.soloTeamWhy = { col, duo, why: this.shippedDuoFile(col) ? `${why}; ${more}` : why };
+    }
+    return this.soloTeamWhy.why;
+  }
+
+  private soloClockSaid: Collision | null = null;
+  private soloClockNote(col: Collision): void {
+    if (this.soloClockSaid === col || clockworkRefusal(col) === null) return;
+    this.soloClockSaid = col;
+    const unported = unportedOf(col);
+    const c = clockworkOf(col);
+    const what =
+      unported.size > 0
+        ? t("ddrace: на карте есть {what}: их нет в симуляторе, бот ищет маршрут без них, и там, где они мешают, бег может сорваться", { what: [...unported.keys()].map(unportedKind).join(", ") })
+        : (c?.draggers.length ?? 0) > 0
+          ? t("ddrace: драггеры этой карты выбирают, кого тянуть, по часам сервера: бот ищет маршрут, но у них бег может сорваться")
+          : (c?.guns.length ?? 0) > 0
+            ? t("ddrace: плазменные турели этой карты стреляют по часам сервера: бот ищет маршрут, но у них бег может сорваться")
+            : (c?.bullets.length ?? 0) === 0 && (c?.lights.every((l) => l.steady) ?? true)
+              ? t("ddrace: предметы этой карты ездят по часам сервера: бот ищет маршрут, но там бег может сорваться")
+              : t("ddrace: лазеры или пули этой карты идут по часам сервера: бот ищет маршрут, но у них бег может сорваться");
+    this.emit("event", what);
+  }
+
+  private soloRaceFlip(flip: () => void, state: () => string): string {
+    const was = this.soloRace();
+    flip();
+    const ended = this.goresOn && this.ddraceOn && (!this.raceStyleAllowed() || this.soloRace() !== was) ? `${this.goresCommand(false)}; ` : "";
+    if (!this.raceStyleAllowed() || this.soloRace() !== was) this.stopDdraceHint();
+    return `${ended}${state()}`;
+  }
+
+  private soloRun(): boolean {
+    return this.ddraceOn && this.soloRace();
+  }
+
+  private readonly lifeClock = new RaceClock();
+  private lifeClockAt: { x: number; y: number } | null = null;
+  private lifeClockWatched = false;
+
+  private noteLifeClock(self: TeeState): void {
+    if (!this.soloSwitch() || !this.collisionReady) {
+      this.lifeClockWatched = false;
+      return;
+    }
+    const prev = this.lifeClockAt;
+    const jumped = prev === null || Math.hypot(self.pos.x - prev.x, self.pos.y - prev.y) > 160;
+    this.lifeClock.observe(this.world.collision, jumped ? self.pos : prev, self.pos, this.world.tick);
+    this.lifeClockAt = { x: self.pos.x, y: self.pos.y };
+  }
+
+  private lifeRaceStarted(): boolean {
+    return !this.lifeClockWatched || this.lifeClock.state === "started";
+  }
+
+  private ddraceAnswer(col: Collision): RaceHint | null {
+
+    const refused = this.soloRace() ? null : clockworkRefusal(col);
+    if (refused !== null) return { has: false, why: refused };
+
+    const solo = this.soloRace();
+    const h = this.ddraceHint;
+    if (h !== null && h.col === col && (h.solo === true) === solo) {
+
+      if (h.answer === null && h.worker !== null && Date.now() - h.started > h.maxMs) {
+        void h.worker.terminate();
+        h.worker = null;
+        h.answer = { has: false, why: DDRACE_HINT_TIMEOUT_WHY };
+        h.key = "";
+      }
+      return h.answer;
+    }
+
+    const key = `${mapKeyOf(col, null, "race")}${solo ? "|solo" : ""}`;
+
+    if (h !== null && h.key === key) {
+      h.col = col;
+      return h.answer;
+    }
+    this.stopDdraceHint();
+
+    const known = solo ? this.ddraceHintKnownSolo : this.ddraceHintKnown;
+
+    const maxMs = DDRACE_HINT_MAX_MS * (solo ? soloCourseBuilds(col) : 1);
+    if (known !== null && known.key === key) {
+      this.ddraceHint = { col, key, ...(solo ? { solo: true as const } : {}), map: this.mapName(), started: Date.now(), maxMs, answer: known.answer, worker: null };
+      return known.answer;
+    }
+    const hint: { col: Collision; key: string; solo?: true; map: string; started: number; maxMs: number; answer: RaceHint | null; worker: Worker | null } = { col, key, ...(solo ? { solo: true as const } : {}), map: this.mapName(), started: Date.now(), maxMs, answer: null, worker: null };
+    this.ddraceHint = hint;
+    const done = (answer: RaceHint): void => {
+      hint.worker = null;
+
+      if (this.ddraceHint !== hint || hint.answer !== null) return;
+      hint.answer = answer;
+      if (solo) this.ddraceHintKnownSolo = { key, answer };
+      else this.ddraceHintKnown = { key, answer };
+    };
+    try {
+      const w = new Worker(new URL("./goresHintThread.ts", import.meta.url), { workerData: { kind: "race", snapshot: col.snapshot(), ...(solo ? { solo: true as const } : {}) } satisfies HintInit, resourceLimits: { maxOldGenerationSizeMb: DDRACE_HINT_HEAP_MB, maxYoungGenerationSizeMb: DDRACE_HINT_YOUNG_MB } });
+      w.unref();
+      hint.worker = w;
+      w.once("message", (m: unknown) => {
+        done(raceHintOf(m));
+        void w.terminate();
+      });
+
+      w.once("error", (e: unknown) => {
+        if (this.ddraceHint === hint) hint.answer = { has: false, why: e instanceof Error ? e.message : String(e) };
+
+        hint.key = "";
+        hint.worker = null;
+      });
+    } catch (e) {
+      hint.answer = { has: false, why: e instanceof Error ? e.message : String(e) };
+    }
+    return null;
+  }
+
+  private stopDdraceHint(): void {
+    const w = this.ddraceHint?.worker;
+    if (w !== undefined && w !== null) void w.terminate();
+    this.ddraceHint = null;
+  }
+
+  private ddracePanelOf(): DdracePanel {
+    const second = this.cfg.second === true;
+    const none = { ddraceMap: false, ddraceBuilding: false, ddraceMate: false, ddraceAsk: false, ddraceSecond: second, ddraceRisky: false };
+    if (!this.raceStyleAllowed()) return none;
+
+    const mate = this.partnerOnServer() >= 0 || this.soloRace();
+    if (!this.collisionReady) return { ...none, ddraceMate: mate };
+    const col = this.world.collision;
+
+    const risky = (a: RaceHint | null): boolean => a !== null && a.has && this.courseRisk(a.course.course) !== null && !this.duoSure(col);
+
+    if ((!second || this.ddraceOn) && this.shippedDuoThere(col)) return { ...none, ddraceMap: true, ddraceMate: mate };
+    if (!this.ddraceOn && (second || this.lowCpu || this.cfg.raceHintAsk === true)) {
+
+      const h = this.ddraceHint;
+      if (!second && h !== null && h.col === col && (h.solo === true) === this.soloRace()) return { ...none, ddraceMap: h.answer !== null && h.answer.has, ddraceBuilding: h.answer === null, ddraceMate: mate, ddraceRisky: risky(h.answer) };
+
+      if (!second && this.soloRace() && this.soloSure(col)) return { ...none, ddraceMap: true, ddraceMate: mate };
+      return { ...none, ddraceMate: mate, ddraceAsk: !second };
+    }
+    const a = this.ddraceAnswer(col);
+    return { ...none, ddraceMap: a !== null && a.has, ddraceBuilding: a === null, ddraceMate: mate, ddraceRisky: risky(a) };
+  }
+
+  private ddracePanel(): DdracePanel & { ddraceSolo?: boolean; ddraceTeamMap?: boolean } {
+    if (!this.soloSwitch()) return this.ddracePanelOf();
+    const solo = this.soloRace();
+    if (solo && this.collisionReady && this.soloTeamRefusal(this.world.collision) !== null) return { ddraceMap: false, ddraceBuilding: false, ddraceMate: true, ddraceAsk: false, ddraceSecond: false, ddraceRisky: false, ddraceSolo: true, ddraceTeamMap: true };
+    const p = this.ddracePanelOf();
+
+    return { ...p, ddraceSolo: solo, ...(solo && p.ddraceRisky && this.collisionReady && this.soloSure(this.world.collision) ? { ddraceRisky: false } : {}) };
+  }
+
+  private soloSure(col: Collision): boolean {
+    if (this.gores !== null && this.gores.col === col && this.gores.solution?.complete === true) return true;
+    if (this.shippedSoloFileOf?.col !== col) this.shippedSoloFileOf = { col, there: existsSync(join(this.shippedSoloDir, `${mapKeyOf(col, null, "race")}.json`)) };
+    return this.shippedSoloFileOf.there;
+  }
+  private shippedSoloFileOf: { col: Collision; there: boolean } | null = null;
+
+  private shippedSoloDir = SHIPPED_SOLO_DIR;
+
+  private shippedSoloKept: { key: string; hash: string; sol: MapSolution | null } | null = null;
+  private shippedSoloOf(col: Collision, source: CourseSource, key: string): MapSolution | null {
+    const hash = raceCourseHash(source.course);
+    if (this.shippedSoloKept === null || this.shippedSoloKept.key !== key || this.shippedSoloKept.hash !== hash) {
+      const r = shippedSoloRoute(col, source, key, this.shippedSoloDir);
+      if (r !== null && "why" in r) this.log(`solo race: the shipped route of this map is not taken (${r.why})`);
+      this.shippedSoloKept = { key, hash, sol: r !== null && "sol" in r ? r.sol : null };
+    }
+    return this.shippedSoloKept.sol;
+  }
+
+  private courseRisk(course: { loose?: true; struck?: number[] }): "struck" | "loose" | null {
+    return course.struck !== undefined && course.struck.length > 0 ? "struck" : course.loose === true ? "loose" : null;
+  }
+
+  private ddraceRiskNote(source: CourseSource): void {
+    if (this.ddraceRiskSaid) return;
+    const risk = this.courseRisk(source.course);
+    if (risk === null) return;
+    this.ddraceRiskSaid = true;
+    this.emit("event", risk === "struck" ? t("ddrace: надёжной трассы нет: путь идёт через {n} мест(а), которые один ти по расчёту не проходит, маршрут может не найтись", { n: source.course.struck?.length ?? 0 }) : t("ddrace: трасса нестрогая: через фриз, проходимость которого не проверена до конца"));
+  }
+
+  get ddraceActive(): boolean {
+    return this.ddraceOn && !this.soloRace();
+  }
+
+  private ddraceSourceOf(col: Collision): CourseSource | null {
+    const a = this.ddraceAnswer(col);
+    if (a === null || !a.has) return null;
+
+    const soloNow = this.soloRace();
+    if (this.ddraceSrc === null || this.ddraceSrc.col !== col || (float32 && !this.ddraceSrc.float) || this.ddraceSrc.solo !== soloNow) {
+
+      const made = raceSourceFrom(col, a.course);
+      const noted = made.weapons === true && !soloNow;
+      this.ddraceSrc = { col, source: noted ? { ...made, weapons: undefined } : made, float: float32, solo: soloNow };
+      if (noted) this.log("ddrace: a grenade or a jetpack lies near the route; not used (two bots on one route: a blast would push the other off it)");
+    }
+    return this.ddraceSrc.source;
+  }
+
+  private styleSourceOf(col: Collision): CourseSource | null {
+    return this.ddraceOn ? this.ddraceSourceOf(col) : this.goresSourceOf(col);
+  }
+
+  private styleKind(): SourceKind {
+    return this.ddraceOn ? "race" : "gores";
+  }
+
+  private styleStart(): { kind: SourceKind; course?: RaceCourse; courseHash?: string; weapons?: true; ladder?: true } {
+
+    if (!this.ddraceOn) return this.gores === null ? { kind: "gores" } : { kind: "gores", courseHash: goresCourseHash(this.gores.source.course) };
+
+    const a = this.ddraceHint !== null && (this.ddraceHint.solo === true) === this.soloRace() ? this.ddraceHint.answer : undefined;
+
+    const solo = this.soloRace() ? { weapons: true as const, ladder: true as const } : {};
+    return a !== undefined && a !== null && a.has ? { kind: "race", course: a.course, ...solo } : { kind: "race", ...solo };
+  }
+
+  private partnerOnServer(): number {
+    if (this.partnerId === -1) return -1;
+    for (const c of this.client?.SnapshotUnpacker?.AllObjClientInfo ?? []) if (c.id !== this.ownId && this.isPartnerTee(c.id)) return c.id;
+    return -1;
+  }
+
+  private partnerForPrediction(): TeeState | null {
+    const noCollision = this.tuneFlag("player_collision") === false;
+    const noHooking = this.tuneFlag("player_hooking") === false;
+    if (noCollision && noHooking) return null;
+    const id = this.partnerOnServer();
+    if (id < 0) return null;
+    const tee = this.world.getTee(id);
+    if (tee === undefined || !tee.alive) return null;
+    if (!noCollision && !noHooking) return tee;
+
+    return { ...tee, ddnetFlags: (tee.ddnetFlags ?? 0) | (noCollision ? CHARACTERFLAG_COLLISION_DISABLED : 0) | (noHooking ? CHARACTERFLAG_HOOK_HIT_DISABLED : 0) };
   }
 
   private goresDir(): string | null {
@@ -3423,7 +4150,13 @@ export class DdnetBot {
     if (names.length === 0) return;
     this.goresTuneSaid = true;
     const list = names.slice(0, 5).join(", ") + (names.length > 5 ? ", ..." : "");
-    this.emit("event", t("горес: на этом сервере изменена физика ({list}): маршрут рассчитан на физику самой карты и может не пройти", { list }));
+    this.emit("event", this.styled(t("горес: на этом сервере изменена физика ({list}): маршрут рассчитан на физику самой карты и может не пройти", { list })));
+  }
+
+  private ddraceHolding(): string | null {
+    const h = this.ddraceHold;
+    if (!this.ddraceOn || h === null || this.world.tick - h.tick < 0 || this.world.tick - h.tick > GORES_WAIT_STALE_TICKS) return null;
+    return h.why === "build" ? t("ddrace: строю трассу…") : this.cfg.second === true ? t("ddrace: первого бота нет на сервере, бот стоит, пока тот не вернётся") : t("ddrace: второго бота нет на сервере, бот стоит, пока тот не вернётся");
   }
 
   private goresWaiting(): boolean {
@@ -3463,31 +4196,74 @@ export class DdnetBot {
     return false;
   }
 
-  private goresCommand(on: boolean): string {
+  private goresCommand(on: boolean, ddrace = false): string {
     if (!on) {
       if (!this.goresOn) return "gores: off";
-      this.goresOn = false;
-      this.goresFloat(false);
+      const was = this.ddraceOn;
+      const leaving = was ? this.team : null;
+
       this.dropGores();
+
+      if (leaving !== null && leaving.beginLeave(this.world.tick)) {
+        this.teamLeave = leaving;
+        this.log("team: the style is off, leaving the team");
+      }
+      this.goresOn = false;
+      this.ddraceOn = false;
+      this.ddraceHold = null;
+      if (was) this.releaseShowOthers();
+      this.goresFloat(false);
+
       if (this.timing !== null) this.timing.clock.fixedHold = null;
       if (!this.goresTimingWas) this.setInputTiming(false);
+      if (was) {
+
+        if (this.cfg.second === true && this.ddraceHint?.answer === null) this.stopDdraceHint();
+        this.ddraceRelay(false);
+        return t("ddrace: выключен, бот играет как обычно");
+      }
       return "gores: off -- plays as usual";
     }
-    if (!this.goresAllowed()) return "gores: a test feature, switched off (start the bot with DDNET_AI_GORES=1, or say !gores on, to try it)";
-    if (!this.collisionReady) return "gores: the map is not loaded yet, try again in a moment";
+    if (ddrace) {
+
+      if (!this.raceStyleAllowed()) return this.cfg.second === true ? t("ddrace: выключен (включи в настройках «Рейс с дамми (бета)» или !ddrace on)") : t("ddrace: выключен (включи в настройках «Соло-рейс» или «Рейс с дамми (бета)», или !solorace on, !ddrace on)");
+    } else if (!this.goresAllowed()) return "gores: switched off (say !gores on to switch it back on)";
+    if (!this.collisionReady) return ddrace ? t("ddrace: карта ещё не загружена, попробуй через секунду") : "gores: the map is not loaded yet, try again in a moment";
+
+    if (ddrace && this.partnerOnServer() < 0 && !this.soloRace()) return this.cfg.second === true ? t("ddrace: нужен первый бот на этом сервере") : this.partnerName !== "" ? t("ddrace: второй бот ещё не на сервере, попробуй через минуту") : t("ddrace: нужен второй бот (дамми) на этом сервере: включи его в окне");
     const col = this.world.collision;
-    if (this.goresSourceOf(col) === null) return "gores: this map has no gores course (no spawn with a way to a finish line): staying as it is";
 
-    if (this.goresOn && this.gores !== null && this.gores.col === col) {
+    const refused = ddrace && this.soloRace() ? null : clockworkRefusal(col);
+    if (refused !== null) return ddrace ? asDdrace(refused) : refused;
 
-      if (this.nav !== null) this.cancelNav("gores on");
+    const teamWhy = ddrace && this.soloRace() ? this.soloTeamRefusal(col) : null;
+    if (teamWhy !== null) return teamWhy;
+
+    let building = false;
+
+    if (ddrace && !this.shippedDuoThere(col)) {
+      const a = this.ddraceAnswer(col);
+      if (a !== null && !a.has) return this.ddraceNoCourseText(a.why);
+      building = a === null;
+    } else if (!ddrace && this.goresSourceOf(col) === null) return "gores: this map has no gores course (no spawn with a way to a finish line): staying as it is";
+
+    const switched = this.goresOn && this.ddraceOn !== ddrace ? `${this.goresCommand(false)}; ` : "";
+
+    if (this.goresOn && this.ddraceOn === ddrace && ((this.gores !== null && this.gores.col === col) || (this.duo !== null && this.duo.col === col))) {
+
+      if (this.nav !== null) this.cancelNav(ddrace ? "ddrace on" : "gores on");
       this.mode = "fight";
       this.acting = true;
-      return "gores: on";
+
+      if (ddrace) {
+        this.ddraceRelayed = false;
+        this.ddraceRelay(true);
+      }
+      return ddrace ? t("ddrace: включён") : "gores: on";
     }
 
     const ended = this.raceOn ? `${this.raceCommand(false)}; ` : "";
-    const gave = this.nav !== null ? `${this.cancelNav("gores on")}; ` : "";
+    const gave = this.nav !== null ? `${this.cancelNav(ddrace ? "ddrace on" : "gores on")}; ` : "";
     if (this.trek !== null) this.endTrek();
 
     if (this.duelMode === "on") this.duelMode = "auto";
@@ -3495,12 +4271,22 @@ export class DdnetBot {
     this.mode = "fight";
     this.acting = true;
     const wasOn = this.goresOn;
+
+    if (!wasOn) this.soloSearchKey = "";
     this.goresOn = true;
+    this.ddraceOn = ddrace;
 
     this.goresFloat(true);
     this.goresNoMapSaid = false;
     this.goresGaveUpSaid = false;
+    this.goresCutSaid = -1;
     this.goresTuneSaid = false;
+    this.ddraceBuildSaid = false;
+    this.ddraceStuckSaid = false;
+    this.ddraceNoMapSaid = false;
+    this.ddracePartnerGone = false;
+    this.soloMateSaid = false;
+    this.soloTeamSaid = false;
     this.warnGoresTuning();
 
     if (!wasOn) this.goresTimingWas = this.inputTimingOn;
@@ -3513,8 +4299,29 @@ export class DdnetBot {
 
     this.goresLag = this.goresLeadNow();
     if (this.timing !== null) this.timing.clock.fixedHold = this.goresLag;
+    if (ddrace) {
+
+      const solving = building ? true : this.startGores(col);
+      this.ddraceRelay(true);
+
+      if (building) this.ddraceBuildSaid = true;
+
+      const mateNote = this.soloRace() && this.partnerOnServer() >= 0 && this.gores?.source.weapons === true ? `; ${t("ddrace: второй бот на сервере, маршрут со стрельбой стоит, пока он здесь: выключи второго бота")}` : "";
+      return `${switched}${ended}${gave}${building ? t("ddrace: строю трассу…") : `${t("ddrace: включён")} -- ${solving ? (this.cfg.second === true ? t("маршрут берётся у первого бота (он решает его в фоне), дальше бот бежит от старта до финиша вместе с первым ботом") : this.soloRace() ? t("маршрут решается в фоне или берётся с диска, дальше бот бежит от старта до финиша один") : t("маршрут решается в фоне или берётся с диска, дальше бот бежит от старта до финиша вместе со вторым ботом")) : t("нет трассы")}${mateNote}`}`;
+    }
     const solving = this.startGores(col);
-    return `${ended}${gave}gores: on -- ${solving ? "the route is being solved on a thread (or read from disk), then it runs from the start to the finish" : "no course"} and it fights nobody (a test feature)`;
+    return `${switched}${ended}${gave}gores: on -- ${solving ? "the route is being solved on a thread (or read from disk), then it runs from the start to the finish" : "no course"} and it fights nobody`;
+  }
+
+  private ddraceRelay(on: boolean): void {
+
+    if (on === this.ddraceRelayed || (on && this.soloRace())) return;
+    this.ddraceRelayed = on;
+    try {
+      this.onDdrace?.(on);
+    } catch {
+
+    }
   }
 
   private goresFloatOn = false;
@@ -3527,33 +4334,101 @@ export class DdnetBot {
 
   private startGores(col: Collision): boolean {
 
+    const refused = this.ddraceOn && this.soloRace() ? null : clockworkRefusal(col);
+    if (refused !== null) {
+      this.dropGores();
+      this.goresFloat(false);
+      return false;
+    }
+    if (this.ddraceOn && this.soloRace()) this.soloClockNote(col);
+
     this.goresFloat(true);
-    const source = this.goresSourceOf(col);
+
+    if (this.ddraceOn && this.soloSwitch()) this.ddraceRelay(!this.soloRace());
+
+    if (this.ddraceOn && this.soloRace() && this.soloTeamRefusal(col) !== null) {
+      this.dropGores();
+      this.goresFloat(false);
+      return false;
+    }
+
+    const shipped = this.ddraceOn ? this.shippedDuoRoute(col) : null;
+    if (shipped !== null) {
+      if (this.startDuo(col, null, shipped)) return true;
+      if (this.shippedDuo !== null) this.shippedDuo.sol = null;
+    }
+    const source = this.styleSourceOf(col);
     if (source === null) {
       this.dropGores();
 
       this.goresFloat(false);
       return false;
     }
-    const key = mapKeyOf(col, null);
+
+    if (this.ddraceOn && !this.soloRace() && this.startDuo(col, source)) {
+      if (this.duo?.solution.complete !== true) this.ddraceRiskNote(source);
+      return true;
+    }
+
+    if (this.ddraceOn && !this.soloRun()) this.ddraceRiskNote(source);
+
+    const styleKey = mapKeyOf(col, null, this.styleKind());
+    const key = this.soloRun() ? soloKeyOf(col) : styleKey;
     const kept = this.goresHost !== null && this.goresHost.running && this.goresHost.key === key ? this.goresHost : null;
     this.dropGores(kept === null);
     const dir = this.goresDir();
 
     const second = this.cfg.goresPolish === false && dir !== null;
-    let stored = dir === null ? null : loadSolution(dir, key);
+
+    const fitting = (k: string): MapSolution | null => {
+      const s = dir === null ? null : loadSolution(dir, k);
+      return s !== null && solutionFits(s, source) && clockBaseMismatch(s, col) === null ? s : null;
+    };
+
+    const own = fitting(key);
+    let stored = own;
+
+    if (key !== styleKey && (stored === null || !stored.complete)) {
+      const shared = fitting(styleKey);
+      if (shared !== null && (stored === null || shared.complete)) stored = { ...shared, key };
+    }
+
+    else if (this.ddraceOn && key === styleKey && (stored === null || !stored.complete)) {
+      const solo = fitting(soloKeyOf(col));
+      if (solo !== null && solo.complete) stored = { ...solo, key };
+    }
 
     if (kept !== null) stored = kept.solution() ?? stored;
 
-    const driver = new GoresDriver(col, source, { killCooldownTicks: KILL_COOLDOWN_TICKS });
+    let shippedSolo = false;
+    if (this.soloRun()) {
+      const pick = soloRouteFor(stored, () => this.shippedSoloOf(col, source, styleKey));
+      shippedSolo = pick?.from === "shipped";
+      if (pick !== null) stored = pick.sol;
+    }
+
+    const driver = new GoresDriver(col, source, {
+      killCooldownTicks: KILL_COOLDOWN_TICKS,
+      ...(this.ddraceOn ? { repeatAfterTicks: this.cfg.second === true ? DDRACE_SECOND_RESTART_TICKS : DDRACE_FIRST_RESTART_TICKS } : {}),
+      ...(this.soloRun() ? SOLO_RACE_DRIVER_OPTS : {}),
+    });
+    if (this.soloRun()) driver.startedBefore = () => this.lifeRaceStarted();
+    driver.setSwitchSeed((sim) => this.world.seedSwitches(sim));
+
+    this.team = this.ddraceOn && !this.soloRace() ? this.newTeam(col, false) : null;
+    driver.killHold = (tick) => this.team?.holdsKill(tick) === true;
     if (stored !== null) {
       driver.setSolution(stored);
 
       if (!driver.playable) {
-        driver.setSolution(null);
-        stored = null;
+        const back = own !== null && own !== stored ? own : null;
+        driver.setSolution(back);
+        stored = back !== null && driver.playable ? back : null;
+        if (stored === null) driver.setSolution(null);
+        shippedSolo = false;
       }
     }
+    if (this.soloRun() && !(stored !== null && stored.complete)) this.ddraceRiskNote(source);
     this.gores = driver;
     this.goresKey = key;
     this.goresMapName = this.mapName();
@@ -3571,7 +4446,7 @@ export class DdnetBot {
     this.goresFileSeenMs = Date.now();
 
     const passesLeft = stored !== null && stored.complete && (stored.polish ?? 0) < POLISH_PASSES.length;
-    let partial = dir === null || !passesLeft || this.cfg.goresPolish === false ? null : loadPolishPartial(dir, key);
+    let partial = dir === null || !passesLeft || !this.goresPolishes() ? null : loadPolishPartial(dir, key);
 
     if (partial !== null && stored !== null && partial.pass < (stored.polish ?? 0)) {
       if (dir !== null) dropPolishPartial(dir, key);
@@ -3585,18 +4460,262 @@ export class DdnetBot {
     this.goresBetter = null;
     this.goresFailSaid = false;
     this.goresGaveUpSaid = false;
+    this.goresRungSaid = "";
+
+    if (kept === null && key !== this.soloSearchKey) {
+      this.soloSearchBaseMs = 0;
+      this.soloSearchLastMs = 0;
+      this.soloSearchSpent = false;
+    }
+    this.soloSearchKey = key;
+
+    const budgetSpent = this.soloRun() && this.soloSearchSpent && !(stored !== null && stored.complete);
+
+    const zeroBudget = this.soloRun() && this.cfg.soloSearchBudgetMs !== undefined && this.cfg.soloSearchBudgetMs <= 0 && !(stored !== null && stored.complete);
+
+    const noSearch = zeroBudget || (this.soloRun() && this.batteryLow() && !(stored !== null && stored.complete));
     if (kept !== null) this.goresThrottle(this.fighting());
 
-    else if (!second && (stored === null || !stored.complete || (this.cfg.goresPolish !== false && (stored.polish ?? 0) < POLISH_PASSES.length))) {
+    else if (!second && !noSearch && !budgetSpent && !(this.soloRun() && stored !== null && stored.complete) && (stored === null || !stored.complete || (this.goresPolishes() && (stored.polish ?? 0) < POLISH_PASSES.length))) {
 
-      this.goresHost ??= new GoresSolveHost({ plays: (sol) => this.goresPlays(sol), polish: this.cfg.goresPolish !== false });
+      this.goresHost ??= new GoresSolveHost({ plays: (sol) => this.goresPlays(sol), polish: this.goresPolishes() });
       this.goresThrottle(this.fighting());
-      this.goresHost.start(col, key, stored, {}, partial);
+      this.goresHost.start(col, key, stored, {}, partial, this.styleStart());
     }
-    this.emit("event", second && !(stored !== null && stored.complete) ? t("горес: маршрут берётся у первого бота, свой не решается") : stored === null ? t("горес: маршрут решается в фоне") : stored.complete ? t("горес: маршрут этой карты взят с диска") : t("горес: маршрут этой карты взят с диска, решение продолжается"));
+    if (shippedSolo) this.emit("event", t("ddrace: готовый маршрут этой карты идёт вместе с ботом и проверен целиком: бот бежит его сразу"));
 
-    if ((stored === null || !stored.complete) && dir !== null && this.cfg.goresPack !== false && this.cfg.goresPolish !== false) this.fetchGoresPack(col, key, dir, driver, source);
+    else if (budgetSpent) this.log("ddrace: the route search of this visit of the map is over (its limit spent, or 0): none is started again");
+
+    else if (noSearch && !second) {
+      this.soloSearchSpent = true;
+      if (!zeroBudget) this.emit("event", t("ddrace: батарея телефона ниже {n}%, поэтому бот не ищет маршрут этой карты и бегает только готовое; поиск начнётся в следующий заход на карту, когда телефон заряжен или на зарядке", { n: BATTERY_LOW_PCT }));
+      else this.emit("event", stored === null ? t("ddrace: готового маршрута для этой карты нет, а поиск выключен (!searchlimit 0): бот ждёт маршрут из общего набора") : t("ddrace: маршрут этой карты найден не целиком, а поиск выключен (!searchlimit 0): бот бегает найденную часть"));
+    }
+
+    else if (this.soloRun() && stored === null) this.emit("event", t("ddrace: готового маршрута для этой карты нет: бот ищет его сам (ход поиска в строке состояния) и пока бегает найденную часть"));
+    else this.emit("event", second && !(stored !== null && stored.complete) ? this.styled(t("горес: маршрут берётся у первого бота, свой не решается")) : stored === null ? this.styled(t("горес: маршрут решается в фоне")) : stored.complete ? this.styled(t("горес: маршрут этой карты взят с диска")) : this.styled(t("горес: маршрут этой карты взят с диска, решение продолжается")));
+
+    if ((stored === null || !stored.complete) && dir !== null && this.cfg.goresPack !== false && this.cfg.goresPolish !== false && (!this.ddraceOn || this.soloRun())) this.fetchGoresPack(col, key, dir, driver, source);
     return true;
+  }
+
+  private startDuo(col: Collision, source: CourseSource | null, shipped: DuoSolution | null = null): boolean {
+    const dir = this.goresDir();
+    if (dir === null) return false;
+
+    const rulesWhy = rulesRefusal(col, "duo");
+    if (rulesWhy !== null) {
+      this.log(`ddrace: no duo route on this map (${rulesWhy}), playing the solo route`);
+      return false;
+    }
+
+    const found = shipped !== null ? { sol: shipped, from: "shipped" as const } : source !== null ? duoRouteFor(dir, col, source) : null;
+    if (found === null) return false;
+    const sol = found.sol;
+    if (found.from === "shipped") this.log("ddrace: the duo route is the one shipped with the bot (src/plan/duoRoutes)");
+    let driver: DuoDriver;
+    const main = duoMainTee(sol, this.duoMainRole());
+    const tee = duoTeeOf(main.tee, this.cfg.second === true);
+    try {
+      driver = new DuoDriver(col, sol, tee, { restartTicks: DUO_RESTART_TICKS[tee] });
+
+      this.log(`ddrace: the duo route: this bot plays tee ${tee} (the first bot's tee: ${main.why})`);
+    } catch (e) {
+      this.log(`ddrace: the duo route does not play (${e instanceof Error ? e.message : String(e)}), playing the solo route`);
+      return false;
+    }
+    this.dropGores(true);
+    driver.setSwitchSeed((sim) => this.world.seedSwitches(sim));
+    this.duo = driver;
+
+    this.goresLag = Math.max(this.goresLag, this.goresLeadNow());
+    if (this.timing !== null && this.timing.clock.fixedHold !== null) this.timing.clock.fixedHold = this.goresLag;
+    driver.killHold = (tick) => this.team?.holdsKill(tick) === true;
+    const refused = this.duoLeadRefusal();
+    if (refused !== null) this.log(`ddrace: ${refused} is not a whole number of ticks from ${DUO_MIN_LAG} to ${DUO_MAX_LAG}: the duo route plays the default lead, ${DUO_DEFAULT_LAG}`);
+    this.team = this.newTeam(col, true);
+    this.goresMapName = this.mapName();
+    this.emit("event", t("ddrace: найден общий маршрут для двух ботов ({n} тиков), бот играет за ти {tee}", { n: sol.bestTicks, tee: driver.role }));
+    return true;
+  }
+
+  private shippedDuo: { col: Collision; key: string; sol?: DuoSolution | null } | null = null;
+  private shippedDuoThere(col: Collision): boolean {
+    const dir = this.goresDir();
+    if (dir === null || this.soloRace() || clockworkRefusal(col) !== null || rulesRefusal(col, "duo") !== null) return false;
+    if (this.shippedDuo?.col !== col) this.shippedDuo = { col, key: mapKeyOf(col, null, "duo") };
+    const file = `${this.shippedDuo.key}.json`;
+    return this.shippedDuo.sol !== null && !existsSync(join(dir, file)) && existsSync(join(SHIPPED_DUO_DIR, file));
+  }
+  private shippedDuoRoute(col: Collision): DuoSolution | null {
+    if (!this.shippedDuoThere(col) || this.shippedDuo === null) return null;
+    if (this.shippedDuo.sol === undefined) {
+
+      const was = float32;
+      setFloat32(true);
+      try {
+        const sol = loadDuo(SHIPPED_DUO_DIR, this.shippedDuo.key, col);
+        this.shippedDuo.sol = sol !== null && sol.complete ? sol : null;
+      } finally {
+        setFloat32(was);
+      }
+    }
+    return this.shippedDuo.sol;
+  }
+
+  private duoSureOf: { col: Collision; sure: boolean } | null = null;
+  private duoSure(col: Collision): boolean {
+    if (this.duo !== null && this.duo.col === col) return this.duo.solution.complete;
+    if (this.duoSureOf?.col === col) return this.duoSureOf.sure;
+    const dir = this.goresDir();
+    const source = dir !== null && !this.soloRace() && rulesRefusal(col, "duo") === null && existsSync(join(dir, `${mapKeyOf(col, null, "duo")}.json`)) ? this.ddraceSourceOf(col) : null;
+
+    const was = float32;
+    setFloat32(true);
+    try {
+      this.duoSureOf = { col, sure: source !== null && dir !== null && duoRouteFor(dir, col, source)?.sol.complete === true };
+    } finally {
+      setFloat32(was);
+    }
+    return this.duoSureOf.sure;
+  }
+
+  private duoIdsFor(mate: number): { own: number; mate: number } | undefined {
+    return this.announced >= VERSION_DDNET_128_PLAYERS ? { own: this.ownId, mate } : undefined;
+  }
+
+  private duoSwapped(duo: DuoDriver): void {
+    const active = duoActiveTee(duo.solution);
+    if (this.cfg.second !== true && active !== null && duo.role !== active.tee) {
+      this.emit("event", t("ddrace: на этом маршруте сервер требует, чтобы ти 0 играл бот с меньшим номером клиента, а он у второго бота: бот с твоим ником теперь играет груз (ти {tee}), второй бот проходит карту", { tee: duo.role }));
+      return;
+    }
+    this.emit("event", t("ddrace: этому маршруту нужен ти 0 у бота с меньшим номером на сервере: бот теперь играет за ти {tee}", { tee: duo.role }));
+  }
+
+  private duoMainRole(): DuoMainRole {
+    const raw = this.cfg.duoMainRole;
+    if (raw === undefined) return DUO_MAIN_ROLE_DEFAULT;
+    const v = duoMainRoleOf(raw);
+    if (v !== null) return v;
+    this.log(`ddrace: the setting duoMainRole ${String(raw)} is not active, tee0 or tee1: the first bot plays the default, ${DUO_MAIN_ROLE_DEFAULT}`);
+    return DUO_MAIN_ROLE_DEFAULT;
+  }
+
+  duoFromMate(m: DuoMsg): void {
+    if (m.t === "duoTeam" || m.t === "duoTeamIn") this.team?.receive(m);
+    else this.duo?.receive(m);
+  }
+
+  private newTeam(col: Collision, duo: boolean): DdraceTeam {
+
+    const asked = this.cfg.ddraceTeamLock ?? process.env.DDRACE_TEAM_LOCK !== "0";
+    const lock = duo;
+    if (duo && !asked) this.log("ddrace: the team lock is switched off in the settings, but the joint route cannot start in an unlocked team: locking it for this route");
+    this.teamLeave = null;
+    const team = new DdraceTeam(this.cfg.second === true ? 1 : 0, { lock });
+    team.configure(col.svTeam, duo, this.mapName());
+    team.setTeams(this.teamsState);
+    if (team.needed) this.log(`ddrace: team mode ${col.svTeam ?? "unknown"}, joining a team before the start${lock ? " and locking it" : ""}`);
+    return team;
+  }
+
+  private teamNames(): { own: string[]; mate: string[] } {
+    const cards = this.client?.SnapshotUnpacker?.AllObjClientInfo;
+    const name = (id: number | null): string | undefined => (id === null ? undefined : cards?.find((c) => c.id === id)?.name);
+    const keep = (l: Array<string | undefined>): string[] => l.filter((n): n is string => typeof n === "string" && n !== "");
+
+    return { own: keep([name(this.ownId)]), mate: keep([name(this.partnerId)]) };
+  }
+
+  private askShowOthers(client: TwClient): void {
+    const now = Date.now();
+    const s = this.showOthers;
+    if (s !== null) {
+      if (s.refused || s.tries >= SHOW_OTHERS_TRIES || now - s.at < SHOW_OTHERS_REASK_MS) return;
+      const id = this.partnerOnServer();
+      if (id < 0 || this.world.getTee(id)?.alive === true) return;
+    }
+    try {
+      client.game.Say(DDRACE_SHOW_OTHERS);
+      this.showOthers = { at: now, tries: (s?.tries ?? 0) + 1, refused: false };
+      this.log(`ddrace: ${DDRACE_SHOW_OTHERS} (the other bot is seen in a solo part too)${s === null ? "" : ", asked again: the other bot is on the server and its tee not seen"}`);
+    } catch {
+
+    }
+  }
+
+  private releaseShowOthers(): void {
+    const s = this.showOthers;
+    if (s === null) return;
+    this.showOthers = null;
+    if (s.refused) return;
+    try {
+      this.client?.game.Say(DDRACE_SHOW_OTHERS_OFF);
+      this.log(`ddrace: ${DDRACE_SHOW_OTHERS_OFF} (the style is off)`);
+    } catch {
+
+    }
+  }
+
+  private teamGate(client: TwClient, self: TeeState, pre: boolean): boolean {
+    const team = this.team;
+    if (team === null || !team.needed) return false;
+    const tick = this.world.tick;
+    const r = team.step({ tick, alive: self.alive, pre, ownId: this.ownId, mateId: this.partnerOnServer(), chatHeld: !this.chatBudget.allows("/lock 1", Date.now(), true) });
+    this.teamOut(client, team, r, tick);
+    return r.hold;
+  }
+
+  private teamOut(client: TwClient, team: DdraceTeam, r: TeamStep, tick: number): void {
+    for (const m of r.send) {
+      try {
+        this.onDuo?.(m);
+      } catch {
+
+      }
+    }
+
+    for (const line of r.commands) {
+      try {
+        client.game.Say(line);
+
+        this.chatBudget.record(line, Date.now());
+        this.log(`team: ${line}`);
+      } catch {
+
+      }
+    }
+    for (const n of team.takeNotes()) this.log(`team: ${n}`);
+    for (const e of team.takeEvents()) this.teamEvent(e, team.teamNumber);
+    if (r.kill && tick - this.lastKillTick >= KILL_COOLDOWN_TICKS && this.sendKill(client)) {
+      this.lastKillTick = tick;
+      this.stats.selfKills++;
+    }
+  }
+
+  private teamLeaveStep(client: TwClient, self: TeeState): void {
+    const team = this.teamLeave;
+    if (team === null) return;
+    const tick = this.world.tick;
+    const r = team.step({ tick, alive: self.alive, pre: true, ownId: this.ownId, mateId: this.partnerId ?? -1, chatHeld: !this.chatBudget.allows("/lock 1", Date.now(), true) });
+
+    if (!this.acting || this.nav !== null) r.kill = false;
+    this.teamOut(client, team, r, tick);
+    if (!team.leaving) {
+      this.log(`team: ${team.left ? "out of the team" : "could not leave the team"}`);
+      this.teamLeave = null;
+    }
+  }
+
+  private teamEvent(e: TeamEvent, number: number): void {
+    if (e === "joined") this.emit("event", t("ddrace: оба бота в одной команде {team}", { team: number }));
+    else if (e === "locked") this.emit("event", t("ddrace: оба бота в одной команде {team}, команда закрыта", { team: number }));
+    else if (e === "gaveUp") this.emit("event", t("ddrace: не удалось собрать общую команду, боты стоят и попробуют снова чуть позже"));
+    else if (e === "noWord") this.emit("event", t("ddrace: первый бот не прислал номер команды, бот играет без команды"));
+    else if (e === "disabled") this.emit("event", t("ddrace: сервер не даёт команд (Teams are disabled), боты играют без команды"));
+    else if (e === "mateWait") this.emit("event", t("ddrace: второй бот ещё не вошёл в команду {team}, первый бот держит её и ждёт", { team: number }));
+    else this.emit("event", t("ddrace: сервер требует команду для старта (sv_team 2), боты вступают в команду"));
   }
 
   private fetchGoresPack(col: Collision, key: string, dir: string, driver: GoresDriver, source: CourseSource): void {
@@ -3604,7 +4723,9 @@ export class DdnetBot {
     this.goresPackFlight = driver;
     void (async () => {
       try {
-        const got = await getPack(col, key, dir, { source, fetchFn: this.cfg.goresPackFetchFn });
+
+        const packKey = source.kind === "race" ? mapKeyOf(col, null, "race") : key;
+        const got = await getPack(col, packKey, dir, { source, fetchFn: this.cfg.goresPackFetchFn, ...(source.kind === "race" ? { race: true } : {}) });
 
         if (typeof got === "string") {
           if (this.gores === driver) goresPackMissed(key, got);
@@ -3622,8 +4743,10 @@ export class DdnetBot {
     })();
   }
 
-  private takeGoresPack(col: Collision, key: string, driver: GoresDriver, sol: MapSolution): void {
+  private takeGoresPack(col: Collision, key: string, driver: GoresDriver, given: MapSolution): void {
     if (!this.goresOn || this.goresKey !== key || this.gores !== driver || driver.col !== col || this.world.collision !== col) return;
+
+    const sol = given.key === key ? given : { ...given, key };
     if (!sol.complete) {
       goresPackMissed(key, "absent");
       return;
@@ -3656,11 +4779,24 @@ export class DdnetBot {
     this.goresTicks = sol.bestTicks;
     this.goresDirty = false;
     this.goresSavedMs = Date.now();
-    this.emit("event", t("горес: маршрут этой карты взят из общего набора маршрутов и проверен здесь"));
-    this.goresHost ??= new GoresSolveHost({ plays: (s) => this.goresPlays(s), polish: this.cfg.goresPolish !== false });
+    this.emit("event", this.styled(t("горес: маршрут этой карты взят из общего набора маршрутов и проверен здесь")));
+
+    this.solveChat.forgo();
+
+    if (this.soloRun()) {
+      this.goresHost?.cancel();
+      return;
+    }
+    this.goresHost ??= new GoresSolveHost({ plays: (s) => this.goresPlays(s), polish: this.goresPolishes() });
     this.goresHost.cancel();
     this.goresThrottle(this.fighting());
-    this.goresHost.start(col, key, sol, {}, null);
+
+    if (!this.goresPolishes()) return;
+    this.goresHost.start(col, key, sol, {}, null, this.styleStart());
+  }
+
+  private goresPolishes(): boolean {
+    return this.cfg.goresPolish !== false && this.cfg.goresFaster !== false;
   }
 
   private goresPeekMs = 0;
@@ -3671,7 +4807,7 @@ export class DdnetBot {
     const gores = this.gores;
     const whole = gores.solution !== null && gores.solution.complete;
     const host = this.goresHost;
-    const solving = host !== null && host.status().state === "solving";
+    const solving = host !== null && host.state === "solving";
     if (whole && solving) return;
     const dir = this.goresDir();
     if (dir === null) return;
@@ -3688,7 +4824,7 @@ export class DdnetBot {
       if (!whole && !this.goresOwnSolve && !solving && !alive && now - this.goresFileSeenMs >= SECOND_BOT_SOLVE_AFTER_MS) this.goresSolveAlone(gores);
       else if (this.goresOwnSolve && solving && alive && written !== null && !own) {
         const back = loadSolution(dir, this.goresKey);
-        if (back !== null && !back.complete && back.sections.length >= (host?.solution()?.sections.length ?? 0)) this.goresYieldToFirst();
+        if (back !== null && solutionFits(back, gores.source) && !back.complete && back.sections.length >= (host?.solution()?.sections.length ?? 0)) this.goresYieldToFirst();
       }
       return;
     }
@@ -3696,7 +4832,18 @@ export class DdnetBot {
     if (own) return;
     this.goresFileSeenMs = now;
     const sol = loadSolution(dir, this.goresKey);
+
     if (sol === null) return;
+    const why = solutionMismatch(sol, gores.source);
+    if (why !== null) {
+
+      const said = `${this.goresKey}|${sol.courseHash ?? "-"}`;
+      if (this.goresMismatchSaid !== said) {
+        this.goresMismatchSaid = said;
+        this.emit("event", this.styled(t("горес: маршрут первого бота не этой трассы, второй бот его не берёт ({why})", { why })));
+      } else this.log(`first bot's route of another course not taken (${why})`);
+      return;
+    }
     if (!whole && !sol.complete) {
 
       const had = gores.solution;
@@ -3718,7 +4865,8 @@ export class DdnetBot {
     if (!whole) {
 
       const had = gores.solution;
-      gores.setSolution(sol);
+      if (gores.running) gores.extend(sol);
+      else gores.setSolution(sol);
       if (!gores.playable) {
         gores.setSolution(had);
         return;
@@ -3729,7 +4877,7 @@ export class DdnetBot {
       this.goresDoneSeen = true;
       this.goresTicks = sol.bestTicks;
       this.goresDirty = false;
-      this.emit("event", t("горес: маршрут этой карты взят у первого бота"));
+      this.emit("event", this.styled(t("горес: маршрут этой карты взят у первого бота")));
       return;
     }
     const playing = gores.solution;
@@ -3741,15 +4889,15 @@ export class DdnetBot {
     this.goresHost?.cancel();
     this.goresOwnSolve = false;
     this.goresDirty = false;
-    this.emit("event", t("горес: первый бот снова ведёт этот маршрут, второй бот перестал решать его сам"));
+    this.emit("event", this.styled(t("горес: первый бот снова ведёт этот маршрут, второй бот перестал решать его сам")));
   }
 
   private goresSolveAlone(gores: GoresDriver): void {
     this.goresOwnSolve = true;
     this.goresHost ??= new GoresSolveHost({ plays: (sol) => this.goresPlays(sol), polish: false });
     this.goresThrottle(this.fighting());
-    this.goresHost.start(gores.col, this.goresKey, gores.solution, {}, null);
-    this.emit("event", t("горес: первый бот давно не пишет маршрут этой карты, второй решает её сам"));
+    this.goresHost.start(gores.col, this.goresKey, gores.solution, {}, null, this.styleStart());
+    this.emit("event", this.styled(t("горес: первый бот давно не пишет маршрут этой карты, второй решает её сам")));
   }
 
   private goresPlays(sol: MapSolution): boolean {
@@ -3760,8 +4908,10 @@ export class DdnetBot {
     const col = this.world.collision;
 
     if (this.gores !== null && this.gores.col !== col) return null;
-    const source = this.goresSourceOf(col);
+    const source = this.styleSourceOf(col);
     if (source === null) return null;
+
+    if (!solutionFits(sol, source)) return false;
     const probe = new GoresDriver(col, source, { killCooldownTicks: KILL_COOLDOWN_TICKS });
     probe.setSolution(sol);
     return probe.playable;
@@ -3780,17 +4930,33 @@ export class DdnetBot {
   }
 
   private goresWantLag(): number {
-    return Math.min(GORES_MAX_LAG, Math.max(GORES_MIN_LAG, this.goresNeedPeak() + GORES_LEAD_ROOM));
+    return Math.min(this.goresLagCap(), Math.max(this.duo !== null ? this.duoLeadFloor() : GORES_MIN_LAG, this.goresNeedPeak() + GORES_LEAD_ROOM));
+  }
+
+  private duoLeadFloor(): number {
+    return this.cfg.duoLead !== undefined ? (duoLeadOf(this.cfg.duoLead) ?? DUO_DEFAULT_LAG) : (DUO_LEAD_ENV ?? DUO_DEFAULT_LAG);
+  }
+
+  private duoLeadRefusal(): string | null {
+    if (this.cfg.duoLead !== undefined) return duoLeadOf(this.cfg.duoLead) === null ? `the setting duoLead ${String(this.cfg.duoLead)}` : null;
+    return DUO_LEAD_ENV_RAW !== undefined && DUO_LEAD_ENV_RAW.trim() !== "" && DUO_LEAD_ENV === null ? `DDNET_AI_DUO_LEAD=${DUO_LEAD_ENV_RAW}` : null;
+  }
+
+  private goresLagCap(): number {
+    return this.duo !== null ? Math.max(GORES_MAX_LAG, this.duoLeadFloor()) : GORES_MAX_LAG;
   }
 
   private goresLeadNow(): number {
     const want = this.goresWantLag();
     if (this.timing === null) return want;
     const named = this.timing.clock.newestStamp - this.world.tick - 1;
-    return Math.min(GORES_MAX_LAG, Math.max(want, named));
+    return Math.min(this.goresLagCap(), Math.max(want, named));
   }
 
   private dropGores(cancel = true): void {
+    this.settleGoresFinish(true);
+
+    this.goresServerFinish = null;
 
     this.saveGores(true, false);
     if (cancel) {
@@ -3798,6 +4964,9 @@ export class DdnetBot {
       this.goresLiveDrop();
     }
     this.gores = null;
+    this.duo = null;
+    this.team = null;
+    this.duoNoTimingSaid = false;
     this.goresGiven = false;
     this.goresDirty = false;
     this.goresBetter = null;
@@ -3808,7 +4977,11 @@ export class DdnetBot {
     if (h === null) return;
 
     h.setDuty(this.lowCpu || (!this.libSpareCores && this.lag.hint) ? GORES_LOW_DUTY_PERCENT : fighting ? FIGHT_DUTY_PERCENT : this.libSpareCores && !this.lag.hint ? GORES_SPARE_DUTY_PERCENT : GORES_DUTY_PERCENT);
-    h.setPaused(this.duelNow() || (fighting && (!this.libSpareCores || this.lag.hint)));
+    h.setPaused(this.duelNow() || (fighting && (!this.libSpareCores || this.lag.hint)) || this.searchOffline());
+  }
+
+  private searchOffline(): boolean {
+    return this.phase !== "online" && this.cfg.soloSearchBudgetMs !== undefined && this.soloRun();
   }
 
   private saveGores(force: boolean, adopt = true): void {
@@ -3851,7 +5024,7 @@ export class DdnetBot {
     const dir = this.goresDir();
     const host = this.goresHost;
 
-    if (force && host !== null && host.status().state !== "off" && (host.takeSections() !== null || (host.status().state === "done" && !this.goresDoneSeen) || host.improvedPending)) this.goresDirty = true;
+    if (force && host !== null && host.state !== "off" && (host.takeSections() !== null || (host.state === "done" && !this.goresDoneSeen) || host.improvedPending || host.takeLadder())) this.goresDirty = true;
     if (!this.goresDirty || dir === null || host === null || this.goresKey === "") return;
     const now = Date.now();
     if (!force && now - this.goresSavedMs < GORES_SAVE_MS) return;
@@ -3868,6 +5041,11 @@ export class DdnetBot {
         if (disk.complete && this.goresDiskPlays(disk) && (!sol.complete || sol.bestTicks >= disk.bestTicks)) {
           if (disk.sol !== undefined && adopt) this.goresTakeDisk(disk.sol);
           return;
+        }
+
+        if (disk.complete && !sol.complete && this.soloRun() && disk.sol !== undefined) {
+          const source = this.styleSourceOf(this.world.collision);
+          if (source === null || solutionFits(disk.sol, source)) return;
         }
         if (second && !disk.complete && !sol.complete && disk.sections > sol.sections.length) return;
       }
@@ -3922,11 +5100,14 @@ export class DdnetBot {
     this.goresDirty = false;
     const host = this.goresHost;
     if (host === null) return;
+
+    this.solveChat.forgo();
     host.cancel();
     if (this.cfg.goresPolish === false) this.goresOwnSolve = false;
-    else {
+
+    else if (!this.soloRun()) {
       this.goresThrottle(this.fighting());
-      host.start(gores.col, this.goresKey, sol, {}, null);
+      host.start(gores.col, this.goresKey, sol, {}, null, this.styleStart());
     }
   }
 
@@ -3957,7 +5138,14 @@ export class DdnetBot {
     const fresh = host.takeSections();
 
     if (fresh !== null) this.goresRestartWait = GORES_RESTART_MS;
-    const st = host.status();
+    const st = this.solveStatus(host);
+    this.solveNews(host.key, st);
+
+    const rung = st.progress?.rung ?? "";
+    if (rung !== this.goresRungSaid) {
+      this.goresRungSaid = rung;
+      if (rung !== "") this.log(`ddrace: the search's rung: ${rung} (${st.text})`);
+    }
 
     const improved = host.takeImproved();
 
@@ -3979,22 +5167,102 @@ export class DdnetBot {
       }
     }
 
+    if (host.takeLadder()) this.goresDirty = true;
+
     if (improved !== null) {
       this.goresDirty = true;
       const playing = driver.solution;
       const was = playing !== null && playing.complete ? playing.bestTicks : this.goresTicks;
       if (improved.faster && improved.sol.complete && (was <= 0 || improved.sol.bestTicks < was) && playing !== improved.sol) {
         this.goresBetter = improved.sol;
-        if (was > 0) this.emit("event", t("горес: найден маршрут быстрее: {a} с вместо {b} с", { a: (improved.sol.bestTicks / 50).toFixed(1), b: (was / 50).toFixed(1) }));
+        if (was > 0) this.emit("event", this.styled(t("горес: найден маршрут быстрее: {a} с вместо {b} с", { a: (improved.sol.bestTicks / 50).toFixed(1), b: (was / 50).toFixed(1) })));
       }
     }
     if (st.state === "failed" && !this.goresFailSaid) {
       this.goresFailSaid = true;
-      this.emit("event", t("горес: решение остановилось: {why}", { why: st.text }));
+
+      if (this.soloRun() && !host.threadLost) {
+        this.log(`ddrace: the solve stopped: ${host.status().text}`);
+        this.emit("event", t("ddrace: эту карту бот пройти не может: его поиск остановился, найдено участков: {n} из {m}; бот бегает найденную часть", { n: st.done, m: st.total }));
+      } else this.emit("event", this.styled(t("горес: решение остановилось: {why}", { why: st.text })));
     }
     this.saveGores(ended);
 
+    if (this.soloSearchOver(host, st)) return;
+
     if (st.state === "failed" && host.threadLost) this.goresRestart(driver, host);
+  }
+
+  private soloSearchOver(host: GoresSolveHost, st: GoresSolveStatus): boolean {
+    const budget = this.cfg.soloSearchBudgetMs;
+
+    const low = this.batteryLow();
+    if ((budget === undefined && !low) || this.cfg.second === true || !this.soloRun()) return false;
+    const p = st.progress;
+    if (st.state === "solving" && p !== undefined && p.phase === "search") {
+      if (p.elapsedMs < this.soloSearchLastMs) this.soloSearchBaseMs += this.soloSearchLastMs;
+      this.soloSearchLastMs = p.elapsedMs;
+    }
+
+    const searching = (st.state === "solving" && (p === undefined || p.phase === "search")) || (st.state === "failed" && host.threadLost);
+
+    const spent = budget !== undefined && this.soloSearchBaseMs + this.soloSearchLastMs >= budget ? budget : undefined;
+    if (!searching || st.complete || (spent === undefined && !low)) return false;
+    this.saveGores(true);
+    host.cancel();
+    this.goresRestartAt = -1;
+    if (!this.soloSearchSpent && spent === undefined) {
+      this.soloSearchSpent = true;
+      this.emit("event", t("ddrace: поиск маршрута остановлен: батарея телефона ниже {n}%. Найденное сохранено; поиск продолжится в следующий заход на карту, когда телефон заряжен или на зарядке", { n: BATTERY_LOW_PCT }));
+    } else if (!this.soloSearchSpent && spent !== undefined) {
+      this.soloSearchSpent = true;
+
+      const min = Math.max(1, Math.round((this.soloSearchBaseMs + this.soloSearchLastMs) / 60_000));
+
+      if (spent <= 0) this.emit("event", st.done > 0 ? t("ddrace: маршрут этой карты найден не целиком, а поиск выключен (!searchlimit 0): бот бегает найденную часть") : t("ddrace: готового маршрута для этой карты нет, а поиск выключен (!searchlimit 0): бот ждёт маршрут из общего набора"));
+      else this.emit("event", st.done > 0 ? t("ddrace: поиск маршрута остановлен через {n} мин (лимит поиска, !searchlimit): найдено участков: {a} из {b}, бот бегает найденную часть; в следующий заход на карту поиск продолжится", { n: min, a: st.done, b: st.total }) : t("ddrace: поиск маршрута остановлен через {n} мин (лимит поиска, !searchlimit): маршрут пока не найден; в следующий заход на карту поиск продолжится", { n: min }));
+    }
+    return true;
+  }
+
+  private soloSearchHold(): "limit" | "battery" | "off" | null {
+    const driver = this.gores;
+    if (this.cfg.second === true || !this.soloRun() || driver === null || !this.soloSearchSpent || driver.solution?.complete === true) return null;
+
+    if (this.phase !== "online") return null;
+    const budget = this.cfg.soloSearchBudgetMs;
+    return budget !== undefined && budget <= 0 ? "off" : this.batteryLow() ? "battery" : "limit";
+  }
+
+  private soloSearchMore(): string {
+
+    if (this.phase !== "online") return "search more: the bot is not in the game; say it again once it is";
+    const hold = this.soloSearchHold();
+    const driver = this.gores;
+    if (hold === null || driver === null) return "search more: nothing to go on with (the solo race's search of this map was not stopped)";
+    if (hold === "off") return "search more: the search is off (!searchlimit 0): choose a limit first";
+    if (hold === "battery") return `search more: the phone's battery is below ${BATTERY_LOW_PCT}% and not charging`;
+    const key = this.goresKey;
+    const dir = this.goresDir();
+    const source = this.styleSourceOf(driver.col);
+    let stored = dir === null ? null : loadSolution(dir, key);
+
+    if (stored !== null && (stored.complete || source === null || !solutionFits(stored, source) || clockBaseMismatch(stored, driver.col) !== null)) stored = null;
+    stored ??= driver.solution;
+    this.soloSearchBaseMs = 0;
+    this.soloSearchLastMs = 0;
+    this.soloSearchSpent = false;
+    this.goresRestartAt = -1;
+    this.goresRestartWait = GORES_RESTART_MS;
+    this.goresFailSaid = false;
+    this.goresGaveUpSaid = false;
+    this.goresDoneSeen = false;
+    this.goresHost ??= new GoresSolveHost({ plays: (sol) => this.goresPlays(sol), polish: this.goresPolishes() });
+    this.goresThrottle(this.fighting());
+    this.goresHost.start(driver.col, key, stored, {}, null, this.styleStart());
+    const b = this.cfg.soloSearchBudgetMs;
+    this.emit("event", b === undefined ? t("ddrace: поиск маршрута этой карты запущен снова, с найденного места") : t("ddrace: поиск маршрута этой карты запущен снова, с найденного места: ещё до {n} мин", { n: Math.round(b / 60_000) }));
+    return `search more: on again from ${stored === null ? 0 : stored.sections.length} sections${b === undefined ? "" : `, up to ${Math.round(b / 60_000)} min more`}`;
   }
 
   private goresRestart(driver: GoresDriver, host: GoresSolveHost): void {
@@ -4007,24 +5275,219 @@ export class DdnetBot {
     this.goresRestartAt = -1;
     this.goresRestartWait = Math.min(this.goresRestartWait * 2, GORES_RESTART_MAX_MS);
     this.goresFailSaid = false;
-    this.emit("event", t("горес: поток решения потерян, запускаю его снова с того места, где он остановился"));
+    this.emit("event", this.styled(t("горес: поток решения потерян, запускаю его снова с того места, где он остановился")));
     this.goresThrottle(this.fighting());
-    host.start(driver.col, this.goresKey, host.solution(), {}, null);
+    host.start(driver.col, this.goresKey, host.solution(), {}, null, this.styleStart());
     const dir = this.goresDir();
-    const source = this.goresSourceOf(driver.col);
+    const source = this.ddraceOn && !this.soloRun() ? null : this.styleSourceOf(driver.col);
     if (dir !== null && source !== null && this.cfg.goresPack !== false && this.cfg.goresPolish !== false && driver.solution?.complete !== true) {
       goresPackMisses.delete(this.goresKey);
       this.fetchGoresPack(driver.col, this.goresKey, dir, driver, source);
     }
   }
 
+  private solveStatus(host: GoresSolveHost): GoresSolveStatus {
+    const st = host.status();
+    if (!this.soloRun()) return st;
+    let out = st;
+    const p = st.progress;
+    if (p !== undefined) {
+      const rest = { ...p };
+      delete rest.etaMs;
+      const long = st.state === "solving" && p.phase === "search" && p.elapsedMs >= SOLO_LONG_SEARCH_MS;
+
+      const offline = p.paused && this.searchOffline();
+      out = { ...out, progress: { ...rest, ...(long ? { long: true as const } : {}), ...(offline ? { offline: true as const } : {}) } };
+    }
+    if (st.state === "failed" && !host.threadLost) out = { ...out, text: t("бот не проходит эту карту: поиск остановился, найдено участков: {n} из {m}", { n: st.done, m: st.total }) };
+    return out;
+  }
+
+  private goresWalk(gores: GoresDriver, self: TeeState | null): string {
+    const doing = this.styled(gores.doing(self)) + this.goresStuckText();
+    const st = this.goresHost === null ? undefined : this.solveStatus(this.goresHost);
+    if (st === undefined || st.state !== "solving" || st.progress === undefined) return doing;
+    return `${solveLine(st.progress, t)} -- ${doing}`;
+  }
+
+  private solveNews(key: string, st: GoresSolveStatus): void {
+    const now = Date.now();
+    if (now < this.solveNewsAt) return;
+    this.solveNewsAt = now + 1000;
+    const news = { key, state: st.state, complete: st.complete, ...(st.progress === undefined ? {} : { progress: st.progress }) };
+    const logged = this.solveLog.next(news, now);
+    if (logged !== null) {
+      this.solveLog.sent(now);
+      const line = eventLineOf(logged, t);
+      if (line !== "") this.emit("event", this.styled(line));
+    }
+    if (this.cfg.solveChat !== true || this.cfg.second === true) return;
+    const said = this.solveChat.next(news, now);
+    if (said !== null && this.say(chatLineOf(said), true)) this.solveChat.sent(now);
+  }
+
+  private goresStuckText(): string {
+    const st = this.goresHost?.status();
+    if (st === undefined || st.stuckMs === undefined) return "";
+    return ` -- ${t("застрял на участке {n} уже {m} мин", { n: st.done + 1, m: Math.floor(st.stuckMs / 60_000) })}`;
+  }
+
+  private ddraceStuckNote(): void {
+    const st = this.goresHost?.status();
+    const ms = st?.stuckMs ?? 0;
+    if (ms === 0) this.ddraceStuckSaid = false;
+    if (!this.ddraceOn || st === undefined || this.ddraceStuckSaid || ms < DDRACE_STUCK_NOTE_MS) return;
+    this.ddraceStuckSaid = true;
+
+    if (this.soloRun()) {
+      this.emit("event", t("ddrace: участок {n} не решается уже {m} мин, решение продолжается", { n: st.done + 1, m: Math.floor(ms / 60_000) }));
+      return;
+    }
+    this.emit("event", t("ddrace: участок {n} не решается уже {m} мин: возможно, этой карте нужны оба бота вместе, решение продолжается", { n: st.done + 1, m: Math.floor(ms / 60_000) }));
+  }
+
+  private ddraceNoCourseText(why: string): string {
+
+    if (why === clockworkRefusal(this.world.collision)) return asDdrace(why);
+    return why === DDRACE_HINT_TIMEOUT_WHY
+      ? t("ddrace: поиск трассы не уложился в {m} мин, остановлен: загрузи карту заново, и он начнётся снова", { m: Math.round((this.ddraceHint?.maxMs ?? DDRACE_HINT_MAX_MS) / 60_000) })
+      : t("ddrace: на этой карте нет рейс-трассы (причина: {why})", { why });
+  }
+
+  private ddraceCourseReady(col: Collision): boolean {
+    const a = this.ddraceAnswer(col);
+    if (a === null) {
+      if (!this.ddraceBuildSaid) {
+        this.ddraceBuildSaid = true;
+        this.emit("event", t("ddrace: строю трассу…"));
+      }
+      this.ddraceHold = { why: "build", tick: this.world.tick };
+      this.idle();
+      return false;
+    }
+    if (a.has) return true;
+    if (!this.ddraceNoMapSaid) {
+      this.ddraceNoMapSaid = true;
+      this.emit("event", this.ddraceNoCourseText(a.why));
+    }
+    this.goresCommand(false);
+    this.idle();
+    return false;
+  }
+
+  private noteGoresNeed(): void {
+    if (this.timing === null) return;
+    const now = Date.now();
+    const need = this.timing.clock.needAt(1);
+    const last = this.goresNeeds[this.goresNeeds.length - 1];
+    if (last !== undefined && now - last.at < 1000) last.need = Math.max(last.need, need);
+    else this.goresNeeds.push({ at: now, need });
+    while (this.goresNeeds.length > 0 && now - this.goresNeeds[0].at > GORES_NEED_MS) this.goresNeeds.shift();
+  }
+
+  private driveDuo(client: TwClient, self: TeeState, duo: DuoDriver): void {
+    this.askShowOthers(client);
+    const held = this.timing !== null && this.inputTimingOn && INPUT_TIMING_STAMP && this.timing.clock.fixedHold !== null;
+    if (!held) {
+
+      if (!this.duoNoTimingSaid) {
+        this.duoNoTimingSaid = true;
+        this.emit("event", t("ddrace: общий маршрут играется только с входным таймингом (!timing on), бот стоит"));
+      }
+      this.idle();
+      return;
+    }
+    this.duoNoTimingSaid = false;
+
+    if (this.teamGate(client, self, duo.phaseName === "wait")) {
+      this.idle();
+      return;
+    }
+    const tick = this.world.tick;
+    const id = this.partnerOnServer();
+    const partner = id < 0 ? null : (this.world.getTee(id) ?? null);
+    duo.noteKill(this.lastKillTick);
+    this.noteGoresNeed();
+    const lag = this.goresLag;
+
+    try {
+      const soonest = this.timing?.soonest() ?? null;
+      for (const m of duo.catchUp(self, tick, lag, soonest ?? undefined)) {
+        this.goresSendTick = m.tick;
+        this.sendDuoInput(client, m.input, self.activeWeapon);
+      }
+    } finally {
+      this.goresSendTick = null;
+    }
+    const was = duo.phaseOfRace;
+    const teeWas = duo.role;
+    const r = duo.step(self, partner, tick, lag, id >= 0, this.duoIdsFor(id));
+    if (duo.role !== teeWas) this.duoSwapped(duo);
+    for (const m of r.send) {
+      try {
+        this.onDuo?.(m);
+      } catch {
+
+      }
+    }
+    if (r.lagPlus > 0) {
+      this.goresLag += r.lagPlus;
+      if (this.timing !== null) this.timing.clock.fixedHold = this.goresLag;
+    }
+    for (const n of duo.takeNotes()) this.log(`duo: ${n}`);
+    if (duo.gaveUp !== this.duoGaveUpSaid) {
+      this.duoGaveUpSaid = duo.gaveUp;
+      if (duo.gaveUp) this.emit("event", t("ddrace: общий маршрут раз за разом не начинается или срывается, боты стоят и попробуют снова чуть позже"));
+    }
+    if (was !== "done" && duo.phaseOfRace === "done") {
+      this.goresFinish = { at: tick, bot: duo.clock.time };
+      this.team?.noteFinished(tick);
+    }
+    this.settleGoresFinish();
+    if (r.kill && tick - this.lastKillTick >= KILL_COOLDOWN_TICKS && this.sendKill(client)) {
+      this.lastKillTick = tick;
+      this.stats.selfKills++;
+    }
+    this.sendDuoInput(client, r.input, self.activeWeapon);
+  }
+
+  private sendDuoInput(client: TwClient, input: PlayerInput, activeWeapon: number): void {
+    this.duoLiteral = true;
+    try {
+      this.applyInput(client, input, activeWeapon, "nav");
+    } finally {
+      this.duoLiteral = false;
+    }
+  }
+
   private driveGores(client: TwClient, self: TeeState): void {
     const col = this.world.collision;
+
+    if (this.duo !== null && this.duo.col === col) {
+      this.driveDuo(client, self, this.duo);
+      return;
+    }
     if (this.gores === null || this.gores.col !== col) {
+
+      if (this.ddraceOn && this.soloRace()) {
+        const teamWhy = this.soloTeamRefusal(col);
+        if (teamWhy !== null) {
+          if (!this.soloTeamSaid) {
+            this.soloTeamSaid = true;
+            this.emit("event", teamWhy);
+          }
+          this.goresCommand(false);
+          this.idle();
+          return;
+        }
+      }
+
+      if (this.ddraceOn && this.shippedDuoRoute(col) === null && !this.ddraceCourseReady(col)) return;
       if (!this.startGores(col)) {
         if (!this.goresNoMapSaid) {
           this.goresNoMapSaid = true;
-          this.emit("event", t("горес: на этой карте нет gores-трассы, бот ждёт (!style default, чтобы играть как обычно)"));
+
+          this.emit("event", this.styled((this.ddraceOn && this.soloRace() ? null : clockworkRefusal(col)) ?? t("горес: на этой карте нет gores-трассы, бот ждёт (!style default, чтобы играть как обычно)")));
         }
         this.idle();
         return;
@@ -4033,34 +5496,60 @@ export class DdnetBot {
     }
     const gores = this.gores;
     if (gores === null) return;
-    if (this.goresHost !== null && this.goresHost.status().state !== "off") this.drainGores(gores, this.goresHost);
+    if (this.goresHost !== null && this.goresHost.state !== "off") this.drainGores(gores, this.goresHost);
+    this.ddraceStuckNote();
 
-    if (this.cfg.goresPolish === false && !(gores.solution !== null && gores.solution.complete) && !gores.running) this.goresPeekFile();
+    if (this.cfg.goresPolish === false && !(gores.solution !== null && gores.solution.complete)) this.goresPeekFile();
 
-    if (this.cfg.goresPolish !== false && this.cfg.goresPack !== false && this.goresPackFlight !== gores && !(gores.solution !== null && gores.solution.complete) && this.goresHost?.solution()?.complete !== true && !(this.goresBetter?.complete === true)) {
+    if ((!this.ddraceOn || this.soloRun()) && this.cfg.goresPolish !== false && this.cfg.goresPack !== false && this.goresPackFlight !== gores && !(gores.solution !== null && gores.solution.complete) && this.goresHost?.solution()?.complete !== true && !(this.goresBetter?.complete === true)) {
       const dir = this.goresDir();
-      const source = this.goresSourceOf(col);
+      const source = this.styleSourceOf(col);
       if (dir !== null && source !== null && goresPackMisses.has(this.goresKey) && goresPackMissOver(this.goresKey)) this.fetchGoresPack(col, this.goresKey, dir, gores, source);
+    }
+
+    if (this.ddraceOn && !this.soloRace()) {
+      if (this.partnerOnServer() < 0) {
+        if (!this.ddracePartnerGone) {
+          this.ddracePartnerGone = true;
+          this.ddracePartnerGoneTick = this.world.tick;
+          this.emit("event", this.cfg.second === true ? t("ddrace: первого бота нет на сервере, бот стоит, пока тот не вернётся") : t("ddrace: второго бота нет на сервере, бот стоит, пока тот не вернётся"));
+        }
+        this.ddraceHold = { why: "mate", tick: this.world.tick };
+        this.idle();
+        return;
+      }
+      if (this.ddracePartnerGone) {
+        this.ddracePartnerGone = false;
+        const held = this.world.tick - this.ddracePartnerGoneTick;
+        gores.resume(this.world.tick);
+
+        if (held > DDRACE_HOLD_RESTART_TICKS && gores.restart()) this.log(`ddrace: held for ${held} ticks mid-run, starting the run again`);
+        this.emit("event", this.cfg.second === true ? t("ddrace: первый бот снова на сервере, бег продолжается") : t("ddrace: второй бот снова на сервере, бег продолжается"));
+      }
+    }
+    if (this.ddraceOn && !this.soloRace()) this.askShowOthers(client);
+
+    if (this.ddraceOn && !this.soloRace() && this.teamGate(client, self, gores.phase === "start")) {
+      this.idle();
+      return;
     }
 
     if (this.goresWaitsForOthers(self, gores)) {
       this.idle();
       return;
     }
+
+    if (this.ddraceOn) gores.setPartner(this.partnerForPrediction());
+    if (this.soloRun() && !this.soloMateSaid && gores.firesTape && this.partnerForPrediction() !== null) {
+      this.soloMateSaid = true;
+      this.emit("event", t("ddrace: второй бот на сервере, маршрут со стрельбой стоит, пока он здесь: выключи второго бота"));
+    }
     const was = gores.phase;
     gores.noteKill(this.lastKillTick);
 
     const held = this.timing !== null && this.inputTimingOn && INPUT_TIMING_STAMP && this.timing.clock.fixedHold !== null;
     const lag = held ? this.goresLag : this.lagTicks();
-    if (held && this.timing !== null) {
-      const now = Date.now();
-      const need = this.timing.clock.needAt(1);
-      const last = this.goresNeeds[this.goresNeeds.length - 1];
-
-      if (last !== undefined && now - last.at < 1000) last.need = Math.max(last.need, need);
-      else this.goresNeeds.push({ at: now, need });
-      while (this.goresNeeds.length > 0 && now - this.goresNeeds[0].at > GORES_NEED_MS) this.goresNeeds.shift();
-    }
+    if (held) this.noteGoresNeed();
 
     if (held) {
       try {
@@ -4068,7 +5557,7 @@ export class DdnetBot {
         const soonest = this.timing?.soonest() ?? null;
         for (const m of gores.catchUp(self, this.world.tick, lag, soonest ?? undefined)) {
           this.goresSendTick = m.tick;
-          this.applyInput(client, m.input, self.activeWeapon, "nav");
+          this.sendGoresInput(client, m.input, self.activeWeapon, gores.firesTape);
         }
       } finally {
         this.goresSendTick = null;
@@ -4077,11 +5566,21 @@ export class DdnetBot {
     const r = gores.step(self, this.world.tick, lag);
     if (gores.gaveUp && !this.goresGaveUpSaid) {
       this.goresGaveUpSaid = true;
-      this.emit("event", t("горес: маршрут не проходится, бот ждёт"));
+      this.emit("event", this.styled(t("горес: маршрут не проходится, бот ждёт")));
     } else if (!gores.gaveUp) this.goresGaveUpSaid = false;
+
+    if (gores.cutBefore !== this.goresCutSaid) {
+      this.goresCutSaid = gores.cutBefore;
+      if (gores.cutBefore >= 0) this.emit("event", t("ddrace: участок {k} три раза подряд срывается: бот бегает маршрут до него и пробует участок снова, когда маршрут меняется или чуть позже", { k: gores.cutBefore + 1 }));
+    }
     for (const n of gores.takeNotes()) this.log(`gores: ${n}`);
-    if (was !== "done" && gores.phase === "done") this.emit("event", t("горес: финиш за {s} с", { s: (gores.clock.time / 50).toFixed(2) }));
-    if (r.kill && this.world.tick - this.lastKillTick >= KILL_COOLDOWN_TICKS && this.sendKill(client)) {
+    if (was !== "done" && gores.phase === "done") {
+      this.goresFinish = { at: this.world.tick, bot: gores.clock.time };
+      this.team?.noteFinished(this.world.tick);
+    }
+    this.settleGoresFinish();
+
+    if (r.kill && this.world.tick - this.lastKillTick >= gores.killCooldown && this.sendKill(client)) {
       this.lastKillTick = this.world.tick;
       this.stats.selfKills++;
     }
@@ -4089,13 +5588,22 @@ export class DdnetBot {
     if (held && gores.searchedWalk) {
       try {
         this.goresSendTick = this.world.tick;
-        this.applyInput(client, r.input, self.activeWeapon, "nav");
+        this.sendGoresInput(client, r.input, self.activeWeapon, gores.firesTape);
       } finally {
         this.goresSendTick = null;
       }
       return;
     }
-    this.applyInput(client, r.input, self.activeWeapon, "nav");
+    this.sendGoresInput(client, r.input, self.activeWeapon, gores.firesTape);
+  }
+
+  private sendGoresInput(client: TwClient, input: PlayerInput, activeWeapon: number, fires: boolean): void {
+    this.firesTape = fires;
+    try {
+      this.applyInput(client, input, activeWeapon, "nav");
+    } finally {
+      this.firesTape = false;
+    }
   }
 
   private connect(): void {
@@ -4211,11 +5719,123 @@ export class DdnetBot {
   }
 
   private connectNow(client: TwClient): void {
+
+    const target = (client as unknown as { host: string }).host;
+    if (heldAddress(target) || heldName(this.cfg.host) || (this.remoteName !== null && heldName(this.remoteName))) {
+      const wait = (client.options?.timeout ?? 15000) + 2500;
+      const timer = setTimeout(() => {
+        if (this.stopping || this.client !== client || this.phase !== "connecting") return;
+        this.onDisconnect(`Timed Out. (no packets received for ${wait}ms)`, false);
+      }, wait);
+      timer.unref();
+      return;
+    }
     client.connect().catch((err: unknown) => {
       this.stats.errors++;
       this.emit("event", t("не удалось подключиться к {host}:{port}: {err}", { host: this.cfg.host, port: this.cfg.port, err: String(err) }));
       this.onDisconnect(`connect failed: ${String(err)}`, false);
     });
+  }
+
+  private netWatchStart(): void {
+    if (this.cfg.netWatch !== true || this.netWatchTimer !== undefined) return;
+    if (typeof this.cfg.proxy === "string" && this.cfg.proxy.trim() !== "") return;
+    this.netWatch ??= new NetWatch({
+      now: () => Date.now(),
+      lastRecv: () => {
+        const at = (this.client as unknown as { lastRecvTime?: unknown } | null)?.lastRecvTime;
+        return this.phase === "online" && !this.stopping && !this.netChanging && typeof at === "number" ? at : null;
+      },
+      target: () => {
+        const host = (this.client as unknown as { host?: unknown } | null)?.host;
+        return typeof host === "string" && isIP(host) !== 0 ? { host, port: this.cfg.port } : null;
+      },
+      dead: (ms) => {
+        this.log(`net watch: the server answers a question from a new socket while the connection has been silent for ${ms}ms`);
+        this.networkChanged("silent");
+      },
+    });
+    this.netWatchTimer = setInterval(() => this.netWatch?.tick(), NET_WATCH_TICK_MS);
+    this.netWatchTimer.unref();
+  }
+
+  private netWatchStop(): void {
+    if (this.netWatchTimer !== undefined) clearInterval(this.netWatchTimer);
+    this.netWatchTimer = undefined;
+    this.netWatch?.stop();
+  }
+
+  networkChanged(why: "report" | "silent" = "report"): boolean {
+    const client = this.client;
+    if (!client || this.stopping || this.noReconnect || this.cfg.reconnect === false || this.netChanging) return false;
+
+    if (why === "report" && Date.now() - this.lastNetReportMs < NET_REPORT_MIN_MS) return false;
+    const again = (): void => {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = undefined;
+      }
+      const at = Date.now();
+      if (at - this.lastNetResetMs >= NET_REPORT_MIN_MS) {
+        this.reconnectDelayMs = RECONNECT_MIN_MS;
+        this.lastNetResetMs = at;
+      }
+      this.connect();
+    };
+    if (this.phase === "offline") {
+      if (!this.reconnectTimer) return false;
+      if (why === "report") this.lastNetReportMs = Date.now();
+      again();
+      return true;
+    }
+    const lib = client as unknown as { _Disconnect?: (closeSocket: boolean) => Promise<unknown>; socket?: { removeAllListeners?: (e: string) => void; close?: () => void } };
+    if (typeof lib._Disconnect !== "function" || client.State === teeworlds.Protocol.States.STATE_OFFLINE) return false;
+    this.netChanging = true;
+    if (why === "report") this.lastNetReportMs = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, NET_GOODBYE_MS);
+    });
+
+    const bye = Promise.resolve()
+      .then(() => lib._Disconnect?.(false))
+      .then(
+        () => {},
+        () => {},
+      );
+    void Promise.race([bye, waited]).then(() => {
+      if (timer) clearTimeout(timer);
+      this.netChanging = false;
+      if (this.stopping || this.client !== client) return;
+      try {
+        lib.socket?.removeAllListeners?.("message");
+        lib.socket?.close?.();
+      } catch {
+
+      }
+      lib.socket = undefined;
+
+      this.lastLossMs = Date.now();
+      this.onDisconnect(why === "silent" ? t("сервер отвечает, а соединение молчит: подключаюсь заново") : t("сеть сменилась: подключаюсь заново"), false);
+      if (this.noReconnect || this.stopping) return;
+      again();
+    });
+    return true;
+  }
+
+  phoneReport(raw: unknown): { ok: true; reconnect: boolean } {
+    const r = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    if (r.present !== undefined || r.battery !== undefined) {
+      const level = typeof r.battery === "number" && Number.isFinite(r.battery) ? Math.round(r.battery) : -1;
+      const read = r.present === true ? level >= 0 && level <= 100 : r.present === undefined && level >= 1 && level <= 100 && typeof r.charging === "boolean";
+      this.phoneInfo = { battery: read ? level : null, charging: read && r.charging === true, unrestricted: typeof r.unrestricted === "boolean" ? r.unrestricted : null, at: Date.now() };
+    }
+    return { ok: true, reconnect: r.net === true ? this.networkChanged("report") : false };
+  }
+
+  private batteryLow(): boolean {
+    const p = this.phoneInfo;
+    return p !== null && p.battery !== null && !p.charging && p.battery < BATTERY_LOW_PCT && Date.now() - p.at < PHONE_REPORT_FRESH_MS;
   }
 
   private scheduleReconnect(): void {
@@ -4243,11 +5863,16 @@ export class DdnetBot {
     if (!client) return;
     this.phase = "online";
     this.identityAt = Date.now();
+    this.nickBackAsked = false;
     this.reconnectDelayMs = RECONNECT_MIN_MS;
+    this.netWatchStart();
     this.ownId = -1;
     this.targetId = -1;
     this.lastPos = null;
     this.wasAlive = false;
+    this.teamsState = null;
+    this.team?.setTeams(null);
+    this.teamLeave = null;
     this.killFb.reset();
     this.fbAlive = false;
     this.lastKillCommandTick = -Infinity;
@@ -4272,6 +5897,7 @@ export class DdnetBot {
     this.idle();
 
     client.game.Say("/showall 1");
+    this.showAll = "sent";
     this.log(`connected (map '${client.map?.map_name ?? "?"}')`);
     if (!this.collisionReady) this.refreshCollision();
     const waiter = this.startWaiter;
@@ -4293,6 +5919,8 @@ export class DdnetBot {
     this.broadcast = null;
 
     this.serverTuning = null;
+
+    if (this.cfg.soloSearchBudgetMs !== undefined && this.soloRun()) this.goresHost?.setPaused(true);
 
     if (typeof this.cfg.proxy === "string" && this.cfg.proxy.trim() !== "") this.proxyFresh = true;
 
@@ -4316,6 +5944,8 @@ export class DdnetBot {
     if (this.phase === "offline") return;
     this.phase = "offline";
     this.lastPos = null;
+
+    if (!fromServer && reason.startsWith("Timed Out")) this.lastLossMs = Date.now();
 
     this.emit("event", t(fromServer ? "отключён СЕРВЕРОМ: {reason}" : "отключился: {reason}", { reason: reason || t("(причина не указана)") }));
     this.lastDisconnect = reason || (fromServer ? "kicked, no reason given" : "connection lost");
@@ -4464,11 +6094,49 @@ export class DdnetBot {
     this.emote(a.emoticon);
   }
 
+  private onServerFinishLine(message: string, ours: string[]): void {
+    const fin = parseFinishLine(message);
+    if (fin === null || !ours.includes(fin.name)) return;
+
+    this.ownFinishMs = Date.now();
+    if (!this.goresOn || (this.gores === null && this.duo === null)) return;
+    this.goresServerFinish = { at: this.world.tick, ticks: fin.ticks };
+    this.team?.noteServerFinish(this.world.tick);
+    this.settleGoresFinish();
+  }
+
+  private settleGoresFinish(flush = false): void {
+    const tick = this.world.tick;
+    const f = this.goresFinish;
+    let s = this.goresServerFinish;
+
+    if (s !== null && (tick - s.at >= GORES_FINISH_WAIT_TICKS || tick < s.at)) s = this.goresServerFinish = null;
+    if (f === null) return;
+    let ticks = f.bot;
+    const finisher = this.gores ?? this.duo;
+    if (s !== null && finisher !== null) {
+      const both = finisher.noteServerTime(s.ticks);
+      if (both !== null) {
+        ticks = both.server;
+        if (both.bot !== both.server) this.log(`gores: the server counted ${both.server} ticks for the finish, the bot ${both.bot}`);
+      }
+    } else if (!flush && tick - f.at < GORES_FINISH_WAIT_TICKS && tick >= f.at) return;
+    this.goresFinish = null;
+    this.goresServerFinish = null;
+    this.emit("event", this.styled(t("горес: финиш за {s} с", { s: (ticks / 50).toFixed(2) })));
+  }
+
   private onMessage(msg: TwMessage): void {
 
     if (msg.client_id < 0) {
 
       if (isKillProtectionNotice(msg.client_id, msg.message)) this.killFb.onNotice();
+
+      if (SHOW_OTHERS_REFUSED.test(msg.message) && this.showOthers !== null && !this.showOthers.refused) {
+        this.showOthers.refused = true;
+        this.log("ddrace: the server refuses /showothers (sv_show_others 0)");
+        this.emit("event", t("ddrace: сервер не даёт видеть игроков в соло-зонах (sv_show_others 0): второго бота там не видно, общий маршрут может не начаться"));
+      }
       this.emit("chat", msg.message, t("сервер"), true);
 
       let muted = mutedSeconds(msg.message) ?? 0;
@@ -4483,6 +6151,9 @@ export class DdnetBot {
       const card = this.client?.SnapshotUnpacker?.AllObjClientInfo?.find((c) => c.id === this.ownId)?.name;
       const end = parseDuelEnd(msg.client_id, msg.message, typeof card === "string" ? [card] : [this.serverName()]);
       if (end !== null) this.onDuelEndLine(end);
+      this.onServerFinishLine(msg.message, typeof card === "string" ? [card] : [this.serverName()]);
+      this.team?.hear(msg.message, this.teamNames());
+      this.teamLeave?.hear(msg.message, this.teamNames());
       const answer = this.autoChat.onChat({ from: "", text: msg.message, server: true, me: this.cfg.name, meSaid: this.serverName() });
       if (answer !== null) this.autoSay(answer, msg.message);
       return;
@@ -4505,7 +6176,15 @@ export class DdnetBot {
     if (whisper) this.emit("whisper", msg.message, shown);
     else this.emit("chat", `${msg.team === CHAT_TEAM ? "(team) " : ""}${mentioned ? "*" : ""}${msg.message}`, shown);
 
-    if (this.announceOn) this.announcerOf().heard(who, msg.message, whisper, this.world.tick);
+    if (this.announceOn) {
+      this.announcerOf().heard(who, msg.message, whisper, this.world.tick);
+
+      const since = this.world.tick - this.announcePublicTick;
+      if (msg.client_id >= 0 && msg.client_id !== this.ownId && !this.isPartnerTee(msg.client_id) && since >= 0 && since <= ANNOUNCE_STOP_WINDOW_TICKS && ANNOUNCE_COMPLAINT.test(msg.message)) {
+        this.announcePublicPauseUntil = Date.now() + ANNOUNCE_PUBLIC_PAUSE_MS;
+        this.log(`announce: the public line paused for ten minutes (${who} answered it)`);
+      }
+    }
 
     if (TOKEN.test(msg.message) && !this.isPartnerTee(msg.client_id)) this.tokenReply(who);
     if (this.onList("ignore", who.trim().toLowerCase(), msg.client_id)) return;
@@ -4570,7 +6249,9 @@ export class DdnetBot {
     const key = name.trim().toLowerCase();
     if (this.tokenSeen.has(key)) return;
     this.tokenSeen.set(key, now);
-    this.tokenQueue.push({ text: `/w ${/\s/.test(name) ? `"${name}"` : name} ${TOKEN_REPLY}`, name, until: now + TOKEN_RETRY_MS });
+    const target = whisperTarget(name);
+    if (target === null) return;
+    this.tokenQueue.push({ text: `/w ${target} ${TOKEN_REPLY}`, name, until: now + TOKEN_RETRY_MS });
     this.sendTokenReplies();
   }
 
@@ -4591,6 +6272,10 @@ export class DdnetBot {
 
   private announceLastMs = -Infinity;
 
+  private announcePublicMs = -Infinity;
+  private announcePublicTick = -Infinity;
+  private announcePublicPauseUntil = 0;
+
   private announcerOf(): Announcer {
     if (this.announcer === null) {
 
@@ -4606,9 +6291,9 @@ export class DdnetBot {
       this.emit("event", t("сообщения игрокам о боте включены (!announce off, чтобы выключить)"));
       return;
     }
-    this.emit("event", t("бот раз в 3 минуты пишет одному игроку в личку, что он бот и где его скачать (каждому один раз). Выключить: переключатель «Сообщать игрокам, где скачать бота» в настройках или !announce off"));
+    this.emit("event", t("бот раз в минуту пишет одному игроку в личку, что он бот и где его скачать (каждому один раз). Выключить: переключатель «Сообщать игрокам, где скачать бота» в настройках или !announce off"));
     this.saveSetting("announceSeen", "1");
-    this.announceHoldMs = Date.now() + ANNOUNCE_EVERY_TICKS * 20;
+    this.announceHoldMs = Date.now() + ANNOUNCE_HOLD_MS;
   }
 
   private announceStep(snap: TwSnapshotUnpacker, ownId: number): void {
@@ -4628,8 +6313,25 @@ export class DdnetBot {
     if (!this.chatBudget.allows("/w a b", now, true)) return;
     if (now - this.lastChatMs < CHAT_MIN_INTERVAL_MS) return;
     const players = snap.AllObjClientInfo.filter((c) => c.id !== ownId && !this.isPartnerTee(c.id)).map((c) => ({ id: c.id, name: c.name ?? "", clan: c.clan }));
-    const out = this.announcerOf().next(tick, ownId, players, Math.random);
-    if (out === null) return;
+    const announcer = this.announcerOf();
+    const out = announcer.next(tick, ownId, players, Math.random);
+    if (out === null) {
+
+      if (!announcer.poolEmpty || announcer.humans(players, ownId) === 0) return;
+      if (now - this.announcePublicMs < ANNOUNCE_PUBLIC_EVERY_MS || now < this.announcePublicPauseUntil) return;
+      if (!this.chatBudget.allows(ANNOUNCE_PUBLIC_TEXT, now, true)) return;
+      try {
+        this.client.game.Say(ANNOUNCE_PUBLIC_TEXT);
+      } catch {
+        return;
+      }
+      this.chatBudget.record(ANNOUNCE_PUBLIC_TEXT, now);
+      this.lastChatMs = now;
+      this.announcePublicMs = now;
+      this.announcePublicTick = tick;
+      this.log("announce: said in the public chat (nobody left to whisper)");
+      return;
+    }
 
     try {
       this.client.game.Say(out.text);
@@ -4719,7 +6421,8 @@ export class DdnetBot {
     const typed = whisper === null ? undefined : (whisper[1] ?? whisper[2]);
     if (whisper === null || typed === undefined) return text;
     const server = this.serverNameFor(typed);
-    return server === typed ? text : `/w ${/\s/.test(server) ? `"${server}"` : server} ${whisper[3]}`;
+    const target = server === typed ? null : whisperTarget(server);
+    return target === null ? text : `/w ${target} ${whisper[3]}`;
   }
 
   private lineHeld(text: string): boolean {
@@ -4746,8 +6449,19 @@ export class DdnetBot {
     this.saveRoutes(true);
     this.libBuilder?.cancel();
 
+    if (change.map_name !== this.goresMapName) this.soloSearchKey = "";
     this.dropGores(change.map_name !== this.goresMapName);
     this.goresSrc = null;
+    this.stopGoresHint();
+
+    this.ddraceSrc = null;
+    if (this.ddraceHint !== null && change.map_name !== this.ddraceHint.map) this.stopDdraceHint();
+    this.ddraceBuildSaid = false;
+    this.ddraceStuckSaid = false;
+    this.ddraceNoMapSaid = false;
+    this.ddraceRiskSaid = false;
+    this.soloMateSaid = false;
+    this.soloTeamSaid = false;
     this.goresTuneSaid = false;
     this.goresWaitNow = false;
     this.collisionReady = false;
@@ -4782,6 +6496,10 @@ export class DdnetBot {
 
     this.abSave();
     this.abMap = null;
+
+    this.showOthers = null;
+
+    this.showAll = "wait";
     this.log(`map change: ${change.map_name}`);
   }
 
@@ -4848,9 +6566,10 @@ export class DdnetBot {
     this.routesMap = this.mapName();
     if (this.cfg.routesDir !== undefined) loadUserLibrary(this.routesFile(this.routesMap));
 
-    if (this.walkerMode) {
+    const legsWay = this.wbDef?.crossings.some((c) => c.legs !== undefined) === true;
+    if (this.walkerMode || legsWay) {
       const def = this.wbDef;
-      prepareWalks(this.mapName(), collision, [...(def === null ? [] : wbSides(def).flatMap((s) => sideDef(def, s).spots)), ...autoSpotsUsed(this.mapName(), collision)]);
+      prepareWalks(this.mapName(), collision, [...(def === null ? [] : wbSides(def).flatMap((s) => sideDef(def, s).spots)), ...autoSpotsUsed(this.mapName(), collision)], def?.crossings ?? []);
     }
     this.startAutoLibrary();
     this.log(
@@ -4865,6 +6584,7 @@ export class DdnetBot {
     this.snapTick = typeof tick === "number" ? tick : undefined;
     if (this.snapArrived === 0) this.snapFirstRead = performance.now();
     this.snapArrived++;
+    if (this.showAll === "wait") this.showAll = "due";
     if (this.snapQueued) return;
     this.snapQueued = true;
     setImmediate(() => {
@@ -5105,6 +6825,13 @@ export class DdnetBot {
         return;
       }
       this.ownId = ownId;
+      this.nickBackStep(snap.AllObjClientInfo, ownId, Date.now());
+
+      if (this.showAll === "due" && this.phase === "online") {
+        client.game.Say("/showall 1");
+        this.showAll = "sent";
+        this.log("/showall 1 again: a new map, whose players the server made anew");
+      }
       if (this.tokenQueue.length > 0) this.sendTokenReplies();
 
       const autoLine = this.autoChat.due(this.serverName());
@@ -5136,6 +6863,10 @@ export class DdnetBot {
         this.stuck = null;
         this.helpSeen = null;
         this.walkUnfreeTick = this.world.tick;
+
+        this.lifeClock.reset();
+        this.lifeClockAt = null;
+        this.lifeClockWatched = true;
 
         this.goresWaitSince = -1;
         this.goresWaitNow = false;
@@ -5193,6 +6924,8 @@ export class DdnetBot {
           }
         }
         this.gores?.respawned();
+        this.duo?.respawned();
+        this.team?.noteRespawn(this.world.tick);
         if (this.goresOn && this.timing !== null && this.timing.clock.fixedHold !== null) {
           this.goresLag = this.goresLeadNow();
           this.timing.clock.fixedHold = this.goresLag;
@@ -5202,6 +6935,7 @@ export class DdnetBot {
         this.wbRoute2Said = false;
       }
       this.trackTravel(self.pos);
+      this.noteLifeClock(self);
 
       this.goresTuneZoneNow(self);
 
@@ -5225,6 +6959,7 @@ export class DdnetBot {
       this.forgetWalkActs();
       this.noteHelp(self);
       this.maybeUnstick(client, self);
+      this.teamLeaveStep(client, self);
 
       if (self.frozen !== this.wasFrozen) {
         this.humanEmote(self.frozen ? "freeze" : "thaw", self.frozen ? EMOTICON_DROP : EMOTICON_EXCLAMATION);
@@ -5263,7 +6998,8 @@ export class DdnetBot {
         const goal = this.nav.goal ?? null;
         const tx = Math.trunc(self.pos.x / 32);
         const ty = Math.trunc(self.pos.y / 32);
-        if (goal !== null && inWbHall(this.wbDef, this.wbChooser.side, tx, ty) && ty - goal.ty >= WB_NO_CLIMB_TILES) {
+
+        if (goal !== null && inWbHall(this.wbDef, this.wbChooser.side, tx, ty) && ty - goal.ty >= WB_NO_CLIMB_TILES && sideDef(this.wbDef, this.wbChooser.side).crossing.legs === undefined) {
           this.log(this.cancelNav(`below the WB spot (${goal.tx},${goal.ty}) inside the hall: no climb up to it`));
           this.idleSinceTick = this.world.tick - WB_RETURN_TICKS - 1;
         }
@@ -5400,7 +7136,7 @@ export class DdnetBot {
         const near = spot !== null && side !== null && holding !== null && inWbHall(holding, side, Math.trunc(self.pos.x / 32), Math.trunc(self.pos.y / 32));
         const watch = near ? sideDef(holding, side).watch : null;
 
-        this.wander(client, self, near ? spot.tx * 32 + 16 : undefined, watch === null ? undefined : { x: watch.tx * 32 + 16, y: watch.ty * 32 + 16 }, WB_GUARD && near && !this.wbLowerRole(ownId, holding, side));
+        this.wander(client, self, near ? spot.tx * 32 + 16 : undefined, watch === null ? undefined : { x: watch.tx * 32 + 16, y: watch.ty * 32 + 16 }, this.wbGuardFor(holding) && near && !this.wbLowerRole(ownId, holding, side));
         return;
       }
       this.idleSinceTick = -1;
@@ -5430,6 +7166,11 @@ export class DdnetBot {
     } catch (err) {
       this.stats.errors++;
       this.log(`snapshot error: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
+      try {
+        this.onCaughtError?.(err);
+      } catch {
+
+      }
     }
   }
 
@@ -5509,6 +7250,48 @@ export class DdnetBot {
     if (this.cfg.second === true) return "the second bot's nick changes at the next start: set it in the window";
     this.saveSetting("name", n);
     return "identity: saved for the next start (the second bot knows this one by its nick)";
+  }
+
+  private nickBackAt = 0;
+  private nickBackAsked = false;
+  private nickHeldSaid = false;
+
+  private lastLossMs = 0;
+  private ownFinishMs = 0;
+  private nickBackStep(cards: readonly { id: number; name: string }[] | undefined, ownId: number, now: number): void {
+    if (now - this.nickBackAt < NICK_BACK_MS || this.phase !== "online") return;
+    this.nickBackAt = now;
+    if (!Array.isArray(cards)) return;
+    const want = this.serverName();
+    const mine = cards.find((c) => c.id === ownId)?.name;
+
+    if (mine === want) this.nickHeldSaid = false;
+    if (typeof mine !== "string" || mine === want || !DUPLICATE_PREFIX.test(mine)) return;
+
+    const bare = mine.replace(DUPLICATE_PREFIX, "");
+    if (bare === "" || !want.startsWith(bare)) return;
+
+    if (!this.nickHeldSaid) {
+      this.nickHeldSaid = true;
+      this.emit(
+        "event",
+        now - this.lastLossMs < NICK_GHOST_MS
+          ? t("ник бота сейчас «{mine}», а не «{want}»: бот его не менял. После смены сети или обрыва связи сервер ещё около полутора минут держит прежнее соединение бота под ником «{want}». Когда сервер его отпустит, бот сам вернёт свой ник", { mine, want })
+          : t("ник «{want}» на этом сервере сейчас занят, поэтому сервер дал боту ник «{mine}»: бот его не менял. Его держит другой игрок или прежнее соединение самого бота (после перезапуска бота сервер помнит его ещё около полутора минут). Когда «{want}» освободится, бот сам вернёт свой ник", { mine, want }),
+      );
+    }
+    if (cards.some((c) => c.id !== ownId && c.name === want)) {
+      this.nickBackAsked = false;
+      return;
+    }
+    if (this.nickBackAsked) return;
+    if (now - this.identityAt < INFO_CHANGE_DELAY_MS || now - this.ownFinishMs < NICK_BACK_AFTER_FINISH_MS) return;
+    if (this.chatBudget.held(now) || !this.chatBudget.allows("name change", now, true) || now - this.lastChatMs < CHAT_MIN_INTERVAL_MS) return;
+    this.nickBackAsked = true;
+    this.log(`the nick is free again: asking the server for '${want}' in place of '${mine}'`);
+    this.chatBudget.record("name change", now);
+    this.lastChatMs = now;
+    this.sendIdentity();
   }
 
   private sendIdentity(): void {
@@ -5705,6 +7488,8 @@ export class DdnetBot {
       for (const other of sim.allTees()) if (other.id !== self.id) sim.removeTee(other.id);
       if (sim.getTee(self.id) === undefined) sim.addTee(self.id, self.pos);
       sim.applyTeeState(self.id, self);
+
+      sim.clockAt(this.world.tick);
       for (let t = 0; t < this.lagTicks(); t++) {
         sim.setInput(self.id, this.prevInput);
         sim.step();
@@ -5743,7 +7528,7 @@ export class DdnetBot {
   private edgeFree(wb: WbDef, side: WbSide, tee: TeeState): boolean {
     const tx = Math.trunc(tee.pos.x / 32);
     const ty = Math.trunc(tee.pos.y / 32);
-    return inAnyBox(sideDef(wb, side).approach, tx, ty) || inBox(wbGuardGeom(wb, side).corridor, tx, ty);
+    return inAnyBox(sideDef(wb, side).approach, tx, ty) || (wb.guard !== false && inBox(wbGuardGeom(wb, side).corridor, tx, ty));
   }
 
   private edgeReachable(from: Vec2, tee: TeeState): boolean {
@@ -5859,6 +7644,8 @@ export class DdnetBot {
     if (this.sealSim === null || this.sealSim.collision !== this.world.collision || this.sealSim.noWeakHook !== this.world.noWeakHook) {
       this.sealSim = new SimWorld(this.world.collision, { svHit: true, respawnDelayTicks: 0, infiniteAmmo: true, noWeakHook: this.world.noWeakHook });
     }
+
+    this.sealSim.clockAt(this.world.tick);
     return this.sealSim;
   }
 
@@ -6155,8 +7942,8 @@ export class DdnetBot {
 
     const ropeOnUs = this.world.allTees().some((t) => t.alive && t.id !== ownId && t.hookedPlayer === ownId && !this.isFriendId(t.id));
 
-    const lowerRole = WB_GUARD && wb !== null && wbSide !== null && this.wbLowerRole(ownId, wb, wbSide);
-    const guard = WB_GUARD && !lowerRole && wb !== null && wbSide !== null && meInLeash && me !== undefined ? this.wbGuard(ownId, wb, wbSide, me) : null;
+    const lowerRole = this.wbGuardFor(wb) && wb !== null && wbSide !== null && this.wbLowerRole(ownId, wb, wbSide);
+    const guard = this.wbGuardFor(wb) && !lowerRole && wb !== null && wbSide !== null && meInLeash && me !== undefined ? this.wbGuard(ownId, wb, wbSide, me) : null;
 
     const finish = this.finishTargetOn;
     const hunted =
@@ -6212,7 +7999,7 @@ export class DdnetBot {
         }
         inWb = inWbZone(wb, wbSide, ttx, tty);
 
-        if (WB_GUARD && !lowerRole && inWb && !atWar && tee.hookedPlayer !== ownId && me?.hookedPlayer !== tee.id) {
+        if (this.wbGuardFor(wb) && !lowerRole && inWb && !atWar && tee.hookedPlayer !== ownId && me?.hookedPlayer !== tee.id) {
           if (!tee.frozen && !atUs && tee.vel.y > 0 && !inAnyBox(sideDef(wb, wbSide).zone, ttx, tty)) continue;
           if (tee.frozen && tee.vel.y > WB_FALLING_PX) continue;
         }
@@ -6240,7 +8027,7 @@ export class DdnetBot {
         !roped &&
         guard?.corridor?.id !== tee.id &&
         (tee.frozen || (tee.id === this.targetId && this.nearFreeze(tee.pos))) &&
-        (WB_GUARD && !lowerRole && inWb && tee.frozen && me !== undefined ? this.wbSealedNow(tee, me) || (finish && this.isHeld(tee, roped)) : finish && tee.frozen ? this.isHeld(tee, roped) : this.isSealed(tee, false, roped));
+        (this.wbGuardFor(wb) && !lowerRole && inWb && tee.frozen && me !== undefined ? this.wbSealedNow(tee, me) || (finish && this.isHeld(tee, roped)) : finish && tee.frozen ? this.isHeld(tee, roped) : this.isSealed(tee, false, roped));
 
       const wbFinish = WB_FINISH && wb !== null && wbSide !== null && meInLeash && tee.frozen && !sealed && inWb;
 
@@ -6347,7 +8134,8 @@ export class DdnetBot {
       ...(wire === null ? {} : { planned: wire.planned, cursor: { pinned: wire.shape.pinned, reason: wire.shape.reason } }),
       plan: this.lastPlan,
       walk: this.nav?.goal?.label,
-      ...(this.nav !== null && (this.nav.crossing || this.nav.plannedFreeze) ? { plannedFreeze: true } : {}),
+
+      ...((this.nav !== null && (this.nav.crossing || this.nav.plannedFreeze)) || (this.soloRun() && this.gores?.running === true) ? { plannedFreeze: true } : {}),
     });
 
     this.lastPlan = undefined;
@@ -6373,7 +8161,7 @@ export class DdnetBot {
     if (!this.acting) return;
     const rec = this.clipRing.toRecording({ map: this.mapName(), controller: this.brainName(), selfId });
     if (rec === null || rec.frames.length < 50) return;
-    const worst = mergeOverlapping(findIncidents(rec, { selfId }))
+    const worst = mergeOverlapping(findIncidents(rec, { selfId, noFoe: this.goresOn, ddrace: this.ddraceOn }))
       .filter((i) => i.severity >= (CLIP_SEVERITY_BY_KIND[i.kind] ?? CLIP_SEVERITY))
 
       .filter((i) => i.tick >= rec.frames[Math.floor(rec.frames.length / 2)].tick)
@@ -6515,12 +8303,12 @@ export class DdnetBot {
   }
 
   commandNames(): string[] {
-    return commandSpecs((s) => s, this.raceAllowed(), this.goresAllowed()).map((c) => c.name);
+    return commandSpecs((s) => s, this.raceAllowed(), this.goresAllowed(), this.ddraceAllowed(), this.soloSwitch()).map((c) => c.name);
   }
 
   commandList(): CommandListItem[] {
-    const en = commandSpecs(EN_T, this.raceAllowed(), this.goresAllowed());
-    return commandSpecs((s) => s, this.raceAllowed(), this.goresAllowed()).map((c, i) => ({ name: c.name, args: c.args, ru: c.desc, en: en[i].desc, words: c.words, pool: c.pool }));
+    const en = commandSpecs(EN_T, this.raceAllowed(), this.goresAllowed(), this.ddraceAllowed(), this.soloSwitch());
+    return commandSpecs((s) => s, this.raceAllowed(), this.goresAllowed(), this.ddraceAllowed(), this.soloSwitch()).map((c, i) => ({ name: c.name, args: c.args, ru: c.desc, en: en[i].desc, words: c.words, pool: c.pool }));
   }
 
   knobs(): { key: string; value: unknown; def: unknown; changed: boolean }[] {
@@ -6665,7 +8453,9 @@ export class DdnetBot {
     const owner = this.owner;
 
     const ownerClan = (this.client?.SnapshotUnpacker?.AllObjClientInfo ?? []).find((c) => c.id !== this.ownId && (c.name ?? "").trim() === owner)?.clan ?? "";
-    void modelOrder(text, owner, players, llmChain(this.llm), this.orderReference(), this.ownerCommands(), fetch, 8000, this.orderState(), ownerClan)
+
+    const selfNames = [this.cfg.name, this.partnerName].filter((n) => n !== "");
+    void modelOrder(text, owner, players, llmChain(this.llm), this.orderReference(), this.ownerCommands(), fetch, 8000, this.orderState(), ownerClan, selfNames)
       .then((o) => {
         if (this.stopping || this.owner !== owner || seq !== this.orderSeq) return;
         if (o === null) {
@@ -6688,6 +8478,8 @@ export class DdnetBot {
   private ownerCommands(): Set<string> {
     const set = new Set(this.commandNames().filter((c) => !ORDER_EXCLUDED.has(c)));
     set.add("d");
+
+    set.delete("vote");
     return set;
   }
 
@@ -6699,10 +8491,15 @@ export class DdnetBot {
   }
 
   private orderReference(): string {
-    const lines = helpText(EN_T, this.raceAllowed(), this.goresAllowed()).split("\n");
+    const lines = helpText(EN_T, this.raceAllowed(), this.goresAllowed(), this.ddraceAllowed(), this.soloSwitch()).split("\n");
     if (lines[0] === ORIGIN_HELP_LINE) lines.splice(0, 2);
     return lines
-      .filter((l) => !/^\s*!(\w+)/.test(l) || !ORDER_EXCLUDED.has((/^\s*!(\w+)/.exec(l) as RegExpExecArray)[1].toLowerCase()))
+      .filter((l) => {
+        const m = /^\s*!(\w+)/.exec(l);
+        if (m === null) return true;
+        const w = m[1].toLowerCase();
+        return !ORDER_EXCLUDED.has(w) && w !== "vote";
+      })
       .join("\n");
   }
 
@@ -7511,7 +9308,8 @@ export class DdnetBot {
     const tx = Math.trunc(self.pos.x / 32);
     const ty = Math.trunc(self.pos.y / 32);
     if (this.wbDef.crossings.some((c) => inAnyBox(c.landing, tx, ty) || inAnyBox(c.exit, tx, ty))) return null;
-    if (st.thrown || !inAnyBox(st.crossing.from, tx, ty)) return null;
+
+    if (st.thrown || st.crossing.legs !== undefined || !inAnyBox(st.crossing.from, tx, ty)) return null;
     return st.crossing;
   }
 
@@ -7781,6 +9579,8 @@ export class DdnetBot {
     if (this.pullSim === null || this.pullSim.collision !== this.world.collision || this.pullSim.noWeakHook !== this.world.noWeakHook) {
       this.pullSim = new SimWorld(this.world.collision, { svHit: true, respawnDelayTicks: 0, infiniteAmmo: true, noWeakHook: this.world.noWeakHook });
     }
+
+    this.pullSim.clockAt(this.world.tick);
     return this.pullSim;
   }
 
@@ -7964,8 +9764,12 @@ export class DdnetBot {
     return this.partnerId !== null && this.partnerId >= 0 && this.isPartnerTee(id);
   }
 
+  private wbGuardFor(def: WbDef | null): boolean {
+    return WB_GUARD && def?.guard !== false;
+  }
+
   private wbSpot(ownId: number, def: WbDef, side: WbSide, here?: { tx: number; ty: number }): { tx: number; ty: number } {
-    if (WB_GUARD) {
+    if (this.wbGuardFor(def)) {
       const me = this.world.getTee(ownId);
       const job = me === undefined || this.wbLowerRole(ownId, def, side) ? null : this.wbGuard(ownId, def, side, me);
       if (job?.anchor) return job.anchor;
@@ -7974,7 +9778,7 @@ export class DdnetBot {
   }
 
   private wbLowerRole(ownId: number, def: WbDef, side: WbSide): boolean {
-    if (!WB_GUARD) return false;
+    if (!this.wbGuardFor(def)) return false;
     const tick = this.world.tick;
     if (this.wbLowerTick === tick) return this.wbLower;
     const me = this.world.getTee(ownId);
@@ -8121,10 +9925,12 @@ export class DdnetBot {
     const inside = inWbHall(def, side, tx, ty);
 
     const spots = [this.wbSpot(ownId, def, side, { tx, ty }), ...sideDef(def, side).spots];
+
+    const legs = sideDef(def, side).crossing.legs !== undefined;
     let spot: { tx: number; ty: number } | null = null;
     for (const p of spots) {
       if (onWbSpot({ tx, ty }, p)) return;
-      if (!inside) {
+      if (!inside || legs) {
         spot = p;
         break;
       }
@@ -8140,7 +9946,7 @@ export class DdnetBot {
       this.log(`WB ${side}: no way back to its spots from (${tx},${ty}) without the freeze; holding here`);
       return;
     }
-    const reply = this.startNav([tileGoal(col, spot.tx, spot.ty)], inside ? { throughFreeze: false } : { crossings: def.crossings });
+    const reply = this.startNav([tileGoal(col, spot.tx, spot.ty)], inside && !legs ? { throughFreeze: false } : { crossings: def.crossings });
     this.wbWalk = this.nav !== null;
 
     this.seekingGame = this.nav !== null && this.navReturnMode === "fight";
@@ -8658,6 +10464,11 @@ export class DdnetBot {
     else if (this.frozenSince < 0) this.frozenSince = this.world.tick;
     const frozenFor = self.frozen && this.frozenSince >= 0 ? this.world.tick - this.frozenSince : 0;
 
+    if (this.goresOn && this.duo !== null) {
+      this.stuckAnchor = null;
+      return;
+    }
+
     if (!this.acting) {
       this.stuckAnchor = null;
       return;
@@ -8795,6 +10606,8 @@ export class DdnetBot {
       this.ensurePlanner().reset();
     }
     const sim = this.planSim;
+
+    sim.clockAt(this.world.tick);
 
     if (this.planTargetId !== targetId) {
       if (this.planTargetId >= 0 && !this.planOthersIn.has(this.planTargetId) && sim.getTee(this.planTargetId) !== undefined) {
@@ -9059,7 +10872,7 @@ export class DdnetBot {
     }
 
     const strong = this.strong && (this.cfg.plannerCfg?.population ?? PLANNER_DEFAULTS.population) < STRONG_WB.population;
-    const hall = WB_GUARD_PLANS !== null && !this.wbLowerRole(self.id, def, side) ? WB_GUARD_PLANS[strong ? "strong" : "plain"][side] : strong ? WB_PLAN_STRONG : WB_PLAN_OVERRIDES;
+    const hall = WB_GUARD_PLANS !== null && this.wbGuardFor(def) && !this.wbLowerRole(self.id, def, side) ? WB_GUARD_PLANS[strong ? "strong" : "plain"][side] : strong ? WB_PLAN_STRONG : WB_PLAN_OVERRIDES;
     const gated = this.hallRopeGate ? withHallGate(hall) : hall;
     this.hallPlanNow = true;
     const held = this.wbTurnHoldOn ? withTurnHold(gated) : gated;
@@ -9198,18 +11011,23 @@ export class DdnetBot {
     if (input.hook !== 0 && this.prevInput.hook === 0) this.stats.hooksFired++;
     mv.Hook(input.hook !== 0);
 
-    const wire = this.wireInput(input, producer, replaced);
+    const wire = this.duoLiteral || this.firesTape ? input : this.wireInput(input, producer, replaced);
     mv.SetAim(wire.targetX, wire.targetY);
 
     this.noteAim(wire);
 
     mv.FlagScoreboard?.(this.world.tick % 50 < 2);
 
-    const hands = this.handsStep(input, producer, wire.targetX, wire.targetY);
-    mv.WantedWeapon(hands.weapon !== 0 ? hands.weapon : input.wantedWeapon === 0 ? WEAPON_HAMMER + 1 : input.wantedWeapon);
+    const hands: HandsOut = this.duoLiteral || this.firesTape ? { weapon: 0, press: false } : this.handsStep(input, producer, wire.targetX, wire.targetY);
+
+    mv.WantedWeapon(hands.weapon !== 0 ? hands.weapon : input.wantedWeapon === 0 && !this.firesTape ? WEAPON_HAMMER + 1 : input.wantedWeapon);
     this.handsWished = hands.weapon !== 0;
 
-    if (firePressed(this.prevInput, input)) {
+    if (this.firesTape && ((input.fire - this.prevInput.fire) & 63) === 3 && (input.fire & 1) === 0) {
+
+      const n = client.input.m_Fire & 1 ? 3 : 2;
+      for (let i = 0; i < n; i++) mv.Fire();
+    } else if (firePressed(this.prevInput, input)) {
       this.noteFirePress();
       if (client.input.m_Fire & 1) mv.Fire();
       mv.Fire();

@@ -54,8 +54,9 @@ export function botLine(who: "a" | "b", cmd: string): string {
   return who === "b" ? "!d " + cmd.replace(/^!/, "") : cmd;
 }
 
-export function styleOf(panel: { wbMode?: string | null; inDuel?: boolean; race?: boolean; gores?: boolean } | null | undefined): "default" | "wb" | "duel" | "race" | "gores" {
+export function styleOf(panel: { wbMode?: string | null; inDuel?: boolean; race?: boolean; gores?: boolean; ddrace?: boolean } | null | undefined): "default" | "wb" | "duel" | "race" | "gores" | "ddrace" {
   if (panel && panel.race === true) return "race";
+  if (panel && panel.ddrace === true) return "ddrace";
   if (panel && panel.gores === true) return "gores";
   if (panel && panel.inDuel === true) return "duel";
   const wb = panel ? panel.wbMode : null;

@@ -1,0 +1,6 @@
+# The artefact (src/core/ddsim.wasm) is built with whatever nightly is current (its exact version is in ddsim.wasm.stamp, not pinned
+# here); any recent toolchain with the wasm32 target builds the same semantics (the port uses no FMA and no fast-math), the bytes
+# may differ.
+[toolchain]
+channel = "nightly"
+targets = ["wasm32-unknown-unknown"]

@@ -39,6 +39,8 @@ const samePresses = (a: readonly number[], b: readonly number[] | null): boolean
 
 const STALE_TICKS = 50;
 
+const STALE_ROOM = 10;
+
 const RESEND_KEPT = 2;
 
 const MAX_LATENCY_MS = 1000;
@@ -124,6 +126,8 @@ export class InputClock {
 
   answered = false;
   private lastStamp = -1;
+
+  private holdAhead = 0;
   private readonly sentAt = new Map<number, number>();
   private spikes = 0;
   private readonly needs: number[] = [];
@@ -157,6 +161,7 @@ export class InputClock {
     this.offset = null;
     this.answered = false;
     this.lastStamp = -1;
+    this.holdAhead = 0;
     this.sentAt.clear();
     this.spikes = 0;
     this.needs.length = 0;
@@ -187,7 +192,7 @@ export class InputClock {
   lead(at: number, snapTick: number | null = null): number {
     if (this.offset === null) return 0;
     const b = this.base(at, snapTick);
-    if (this.lastStamp > b.reach + STALE_TICKS) return 0;
+    if (this.lastStamp > b.reach + this.staleAhead(Math.max(this.holdAhead, this.fixedHold ?? 0))) return 0;
     return Math.max(0, this.lastStamp + 1 - b.tick);
   }
 
@@ -196,9 +201,14 @@ export class InputClock {
 
     const snap = !exact && snapTick !== null && snapTick < this.lastSnapTick && this.lastSnapTick - snapTick <= STALE_TICKS ? this.lastSnapTick : snapTick;
     const need = snap === null ? -1 : reach - snap - 1;
-    if (need < 0 || need > STALE_TICKS) return { reach, snap, need, hold: 0, tick: reach };
+
+    if (snap === null || need > this.staleAhead() || (need < 0 && this.fixedHold === null)) return { reach, snap, need, hold: 0, tick: reach };
     const hold = this.fixedHold ?? (this.holding ? this.holdLag() : 0);
     return { reach, snap, need, hold, tick: Math.max(reach, (snap as number) + 1 + hold) };
+  }
+
+  staleAhead(hold: number = this.fixedHold ?? 0): number {
+    return Math.max(STALE_TICKS, hold + STALE_ROOM);
   }
 
   reach(at: number): number {
@@ -225,7 +235,10 @@ export class InputClock {
   stamp(at: number, snapTick: number | null = null, exact = false): Stamp | null {
     if (this.offset === null) return null;
     const { reach, snap, need, hold, tick: base } = this.base(at, snapTick, exact);
-    if (this.lastStamp > reach + STALE_TICKS) this.lastStamp = -1;
+
+    const holdNow = this.fixedHold ?? 0;
+    if (holdNow >= this.holdAhead || this.lastStamp - reach <= holdNow) this.holdAhead = holdNow;
+    if (this.lastStamp > reach + this.staleAhead(this.holdAhead)) this.lastStamp = -1;
     const tick = Math.max(base, this.lastStamp + 1);
 
     if (!exact && need >= 0 && need <= STALE_TICKS) {

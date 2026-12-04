@@ -29,7 +29,7 @@ function teeOf(f: RecFrame, id: number): RecFrame["tees"][number] | undefined {
   return f.tees.find((t) => t.id === id);
 }
 
-function foeOf(f: RecFrame, selfId: number, free = false): RecFrame["tees"][number] | undefined {
+function foeOfAny(f: RecFrame, selfId: number, free = false): RecFrame["tees"][number] | undefined {
   const me = teeOf(f, selfId);
   if (me === undefined) return undefined;
   let best: RecFrame["tees"][number] | undefined;
@@ -49,9 +49,12 @@ function dist(a: { x: number; y: number }, b: { x: number; y: number }): number 
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-export function findIncidents(rec: Recording, opts: { selfId?: number; context?: number } = {}): Incident[] {
+export function findIncidents(rec: Recording, opts: { selfId?: number; context?: number; noFoe?: boolean; ddrace?: boolean } = {}): Incident[] {
   const selfId = opts.selfId ?? rec.selfId ?? 0;
   const context = opts.context ?? 40;
+  const noFoe = opts.noFoe === true;
+  const ddrace = opts.ddrace === true;
+  const foeOf = (f: RecFrame, id: number, free = false): RecFrame["tees"][number] | undefined => (noFoe ? undefined : foeOfAny(f, id, free));
   const F = rec.frames;
   const out: Incident[] = [];
   const clip = (tick: number, severity: number, kind: string, note: string): void => {
@@ -101,8 +104,9 @@ export function findIncidents(rec: Recording, opts: { selfId?: number; context?:
       closing = dist(before, chasedBefore) - dist(me, chased) > 40;
     }
     const kind = walking(i) ? "goto-into-freeze" : closing ? "chased-into-freeze" : "self-freeze";
+    if (ddrace && kind === "goto-into-freeze") continue;
 
-    const hookedByFoe = F[i].tees.some((t) => t.id !== selfId && t.hookedPlayer === selfId);
+    const hookedByFoe = !noFoe && F[i].tees.some((t) => t.id !== selfId && t.hookedPlayer === selfId);
     const rising = was.vy < -0.5;
     const falling = was.vy > 3;
     const how = hookedByFoe ? "on their hook" : rising ? "jumped into it" : falling ? "fell into it" : "walked into it";
@@ -203,7 +207,7 @@ export function findIncidents(rec: Recording, opts: { selfId?: number; context?:
     const foe = foeOf(f, selfId);
     if (me === undefined) continue;
     for (const e of f.events) {
-      if (!e.includes('"hammerFire"') || !e.includes(`"from":${selfId}`) || !e.includes('"hits":0')) continue;
+      if (noFoe || !e.includes('"hammerFire"') || !e.includes(`"from":${selfId}`) || !e.includes('"hits":0')) continue;
       const d = foe === undefined ? Infinity : dist(me, foe);
       if (d > SWING_REACH_PX) clip(f.tick, 5, "swing-at-air", `swung with the opponent ${Number.isFinite(d) ? `${d.toFixed(0)}px` : "nowhere"} away, hammer reaches ${SWING_REACH_PX}px`);
     }
@@ -217,7 +221,7 @@ export function findIncidents(rec: Recording, opts: { selfId?: number; context?:
     if (stuck && stuckFrom < 0) stuckFrom = F[i].tick;
     if (!stuck && stuckFrom >= 0) {
       const held = F[i].tick - stuckFrom;
-      if (held >= 20) clip(stuckFrom, held, "wall-grind", `held a direction for ${held} ticks without moving`);
+      if (held >= 20 && !ddrace) clip(stuckFrom, held, "wall-grind", `held a direction for ${held} ticks without moving`);
       stuckFrom = -1;
     }
   }

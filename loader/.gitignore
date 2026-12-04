@@ -1,0 +1,6 @@
+# Cargo's build output.
+/target/
+# Tauri's generated schemas (src-tauri/gen) and the copy of the window's look
+# that tools/sync-ui.mjs makes before a build.
+/src-tauri/gen/
+/ui/shared/

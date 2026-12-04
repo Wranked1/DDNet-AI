@@ -2,7 +2,7 @@ import { SimWorld } from "../core/world.ts";
 import type { SimState } from "../core/world.ts";
 import { blankTeeState, emptyInput, WEAPON_HAMMER, WEAPON_LASER } from "../core/types.ts";
 import type { PlayerInput, TeeState, WorldEvent } from "../core/types.ts";
-import { Collision } from "../core/collision.ts";
+import { Collision, freezeTicksOf } from "../core/collision.ts";
 import { TILE_DEATH, TILE_DFREEZE, TILE_FREEZE, TILE_NOHOOK, TILE_SOLID, TILE_UNFREEZE } from "../core/tuning.ts";
 import { closestPointOnLineOrNull, vdistance } from "../core/vmath.ts";
 import type { Vec2 } from "../core/vmath.ts";
@@ -1100,8 +1100,6 @@ const LAUNCH_FLIGHT_TICKS = 50;
 const LAUNCH_PROBE_STEP_PX = TILE_PX / 2;
 const TEE_BOX: Vec2 = { x: PHYSICAL_SIZE, y: PHYSICAL_SIZE };
 const launchProbe: Vec2 = { x: 0, y: 0 };
-
-const FREEZE_CLOCK_TICKS = 3 * 50;
 
 const THAW_ESCAPE_TICKS = 40;
 
@@ -3337,7 +3335,7 @@ export class Planner {
       if (meEnd !== undefined && meEnd.frozen) score -= w * this.cfg.selfFreezeBias * meEnd.freezeTicksLeft;
 
       const enSealed = this.cfg.sealTicks > 0 && enEnd !== undefined && enEnd.frozen ? restsInFreeze(world.collision, enEnd.pos, enEnd.vel) : 0;
-      if (enEnd !== undefined && enEnd.frozen) score += w * (this.cfg.noThaw && enSealed > 0 ? FREEZE_CLOCK_TICKS : enEnd.freezeTicksLeft);
+      if (enEnd !== undefined && enEnd.frozen) score += w * (this.cfg.noThaw && enSealed > 0 ? freezeTicksOf(world.collision) : enEnd.freezeTicksLeft);
       if (this.cfg.sealTicks > 0) {
         if (meEnd !== undefined && meEnd.frozen) score -= w * this.cfg.selfFreezeBias * this.cfg.sealTicks * restsInFreeze(world.collision, meEnd.pos, meEnd.vel, true);
         score += w * this.cfg.sealTicks * enSealed;

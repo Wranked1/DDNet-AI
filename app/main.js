@@ -30,6 +30,7 @@ const { planPatch } = require("./lib/patch.js");
 const LOGIC = require("./ui/logic.js");
 const { MASTERS, parseServerList } = require("./lib/servers.js");
 const { createPinger } = require("./lib/ping.js");
+const ADS = require("./lib/ads.js");
 const { runProxyTest } = require("./lib/proxyTest.js");
 const PROXY = require("./lib/proxy.js");
 const { planArchive, archiveName, freeArchivePath } = require("./lib/archive.js");
@@ -39,6 +40,7 @@ const settingsIo = require("./lib/settingsIo.js");
 const { writeZip } = require("./lib/zip.js");
 const { codeStamp, bootRunsLive, relaunchArgs } = require("./lib/codeStamp.js");
 const I18N = require("./ui/i18n.js");
+const TEL = require("./lib/telemetry.js");
 
 const APP_DIR = __dirname;
 const SHELL_ORIGIN = "app://shell";
@@ -80,6 +82,8 @@ const START_HIDDEN = hasFlag("--hidden");
 const PLAY_NOW = hasFlag("--play");
 
 const START_COUNTDOWN_S = 10;
+
+const TELEMETRY_FORCED = TEL.forcedOff({ env: process.env, argv, offline: OFFLINE || Boolean(SHOT_DIR) });
 
 if (process.env.DDNET_AI_USER_DATA) app.setPath("userData", path.resolve(process.env.DDNET_AI_USER_DATA));
 app.setName("DDNet AI");
@@ -147,6 +151,27 @@ function main() {
   let lastFocusAt = 0;
   const logBuf = new RingBuffer(4000);
   const phase = new PhaseWatcher();
+
+  let telemetrySettingsAt = -Infinity;
+  let telemetrySettingsOff = false;
+  function telemetryOn() {
+    if (TELEMETRY_FORCED !== null || root === null) return false;
+    const now = Date.now();
+    if (now - telemetrySettingsAt >= 10_000) {
+      telemetrySettingsAt = now;
+      telemetrySettingsOff = TEL.settingsSayOff(settingsLib.readSettings(root));
+    }
+    return !telemetrySettingsOff;
+  }
+  const spool = TEL.createSpool({ root: () => root, enabled: telemetryOn });
+  const telemetryStarted = Date.now();
+
+  let lastAdId = "";
+  let lastAdLayout = "";
+  function telemetryState() {
+    const s = root === null ? null : settingsLib.readSettings(root);
+    return TEL.stateFor({ root, settings: s, forced: TELEMETRY_FORCED });
+  }
 
   let lang = "ru";
   let T = I18N.makeT(I18N.EN, lang);
@@ -482,7 +507,7 @@ function main() {
     runtime = resolveRuntime();
     addLog("app", t("папка бота: {root}", { root }));
     addLog("app", OFFLINE ? t("запускаю: {what} (без сети)", { what: runtime.label }) : t("запускаю: {what}", { what: runtime.label }));
-    bot = new BotSupervisor({ root, runtime, preferredPort: prefs.get("webPort"), offline: OFFLINE });
+    bot = new BotSupervisor({ root, runtime, preferredPort: prefs.get("webPort"), offline: OFFLINE, extra: TELEMETRY_FORCED !== null ? ["--no-telemetry"] : [] });
     bot.on("line", ({ stream, text }) => addLog(stream, stream === "app" ? tr(text) : text));
     bot.on("spawn", ({ pid, port }) => {
       addLog("app", t("бот запущен, pid {pid}, порт {port}", { pid, port }));
@@ -716,6 +741,11 @@ function main() {
     });
     win.webContents.on("render-process-gone", (_e, d) => {
       if (d.reason === "clean-exit" || win === null || win.isDestroyed() || quitting) return;
+
+      const gone = new Error(String(d.reason).slice(0, 40));
+      gone.name = "RenderProcessGone";
+      gone.stack = "";
+      spool.error(gone, false, "render");
       const now = Date.now();
       crashReloads = crashReloads.filter((t) => now - t < 60_000);
       if (crashReloads.length < 3) {
@@ -1095,6 +1125,15 @@ function main() {
     return { ok: false, error: t("Мастер-серверы DDNet не ответили ({err})", { err: lastErr ? lastErr.message : "?" }), rows: [] };
   }
 
+  const ads = ADS.createAdService({
+    fetch: (...a) => fetch(...a),
+    url: (!app.isPackaged && process.env.DDNET_AI_ADS_URL) || ADS.ADS_URL,
+    userAgent: `ddnet-ai-app/${app.getVersion()}`,
+    offline: () => OFFLINE || Boolean(SHOT_DIR),
+    load: () => prefs.get("adCache"),
+    save: (cache) => prefs.set({ adCache: cache }),
+  });
+
   function pingListed(address) {
     if (serverCache !== null && serverCache.payload.ok && serverCache.payload.rows.some((r) => r.address === address)) return true;
     return prefs.get("favorites").includes(address) || prefs.get("recent").some((r) => r.address === address);
@@ -1144,6 +1183,30 @@ function main() {
     };
     handle("skins:list", () => skinsLib.listSkins(skinOpts()));
     handle("skins:get", (name) => (typeof name === "string" ? skinsLib.readSkin(name, skinOpts()) : null));
+
+    handle("ad:get", async () => {
+      const ad = await ads.get(lang);
+      lastAdId = ad !== null && typeof ad === "object" && typeof ad.id === "string" ? ad.id : "";
+      lastAdLayout = ad !== null && typeof ad === "object" && typeof ad.layout === "string" ? ad.layout : "";
+      return ad;
+    });
+
+    handle("telemetry:get", () => telemetryState());
+    handle("telemetry:newId", () => {
+      if (root === null) return telemetryState();
+      spool.drop();
+      try {
+        TEL.resetId(root);
+      } catch (err) {
+        toast(t("Не записалось: {err}", { err: err.message }), "error");
+      }
+      return telemetryState();
+    });
+
+    handle("telemetry:ad", (act, own) => {
+      if (typeof act !== "string") return;
+      spool.ad(act, own === true || lastAdId === "" ? "own" : lastAdId, lastAdLayout);
+    });
     handle("news:take", () => {
       const now = whatsNewPending;
       whatsNewPending = false;
@@ -1172,6 +1235,11 @@ function main() {
       if (!plan.ok) return { ok: false, errors: Object.fromEntries(Object.entries(plan.errors).map(([k, v]) => [k, tr(v)])) };
 
       if (!settingsLib.isConfigured(cur)) return { ok: true, draft: true, kinds: plan.kinds, replies: [] };
+
+      if (plan.value.telemetry === "off") spool.drop();
+
+      else for (const k of Object.keys(plan.kinds)) spool.setting(k);
+      telemetrySettingsAt = -Infinity;
       try {
         const saved = settingsLib.saveSetup(root, plan.value);
         if (saved.clearedPassword) toast(t("Сервер другой: сохранённый пароль стёрт"), "warn");
@@ -1399,6 +1467,7 @@ function main() {
         out.autostartSeconds = patch.autostartSeconds;
       }
       prefs.set(out);
+      for (const k of [...Object.keys(out), ...("openAtLogin" in patch ? ["openAtLogin"] : [])]) if (TEL.PREF_KEYS.includes(k)) spool.setting(k);
       if ("lang" in out) setLanguage();
       pushState();
       return { ok: true };
@@ -1589,8 +1658,22 @@ function main() {
     app.quit();
   }
 
+  let telemetryStopped = false;
+  function telemetryStop() {
+    if (telemetryStopped) return;
+    telemetryStopped = true;
+    spool.push({ k: "stop", src: "app", mins: Math.max(0, Math.round((Date.now() - telemetryStarted) / 60_000)), why: "quit" });
+    spool.flush();
+  }
+
+  process.on("uncaughtExceptionMonitor", (err) => {
+    spool.error(err, true);
+    spool.flush();
+  });
+
   app.on("before-quit", (e) => {
     quitting = true;
+    telemetryStop();
     if (stopping || bot === null || bot.state === "stopped") return;
     e.preventDefault();
     stopping = true;
@@ -1642,6 +1725,12 @@ function main() {
     if (!(await checkForeignBot())) return;
     startBot();
     pushState();
+
+    spool.push({ k: "start", src: "app", ...(/^\d{1,3}\.\d{1,3}\.\d{1,4}$/.test(process.versions.electron || "") ? { el: process.versions.electron } : {}) });
+    setInterval(() => spool.flush(), 120_000).unref();
+
+    void ads.refresh(false);
+    setInterval(() => void ads.refresh(false), 30 * 60_000).unref();
     if (SHOT_DIR) void runShots().catch((err) => addLog("app", t("снимки: {err}", { err: err.message })));
   });
 

@@ -68,9 +68,53 @@ export function parseOrder(text: string, owner: string, players: readonly string
   return null;
 }
 
+export const NICK_COMMANDS: ReadonlySet<string> = new Set(["war", "friend", "ignore", "target", "target1", "goto"]);
+
+const nickKey = (s: string): string => s.replace(/^@/, "").trim().replace(/\s+/g, " ").toLowerCase();
+
+const STOP_WORDS = new Set(["the", "and", "not", "you", "him", "her", "his", "she", "they", "them", "this", "that", "now", "tee", "bot", "stop", "kill", "fight", "play", "come", "here", "его", "её", "ее", "мне", "меня", "тебя", "все", "всех", "это", "как", "что", "там", "тут", "бот", "стоп", "иди", "сюда", "убей", "бей", "него", "ним", "она", "они"]);
+function namedBy(nick: string, said: string, owner: string, players: readonly string[], selfNames: readonly string[] = []): boolean {
+  const want = nickKey(nick);
+  if (want === "") return false;
+  if (want === nickKey(owner)) return true;
+  if (selfNames.some((n) => nickKey(n) === want)) return true;
+
+  if (STOP_WORDS.has(want)) return false;
+  const text = nickKey(said);
+  const esc = want.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const head = /^[\p{L}\p{N}_]/u.test(want) ? `(?<![\\p{L}\\p{N}_])` : "";
+  const tail = /[\p{L}\p{N}_]$/u.test(want) ? `(?![\\p{L}\\p{N}_])` : "";
+  if (new RegExp(`${head}${esc}${tail}`, "u").test(text)) return true;
+  const fits = players.map(nickKey).filter((p) => p !== "");
+  const common = (a: string, b: string): number => {
+    let i = 0;
+    while (i < a.length && i < b.length && a[i] === b[i]) i++;
+    return i;
+  };
+
+  const runs = (p: string): string[] => [p, ...p.split(/[^\p{L}\p{N}_]+/u).filter((r) => r !== "" && r !== p)];
+  const part = (token: string, p: string): boolean => runs(p).some((r) => r.startsWith(token) && token.length * 2 >= r.length);
+  const near = (token: string, p: string): boolean => runs(p).some((r) => common(token, r) >= Math.max(3, r.length - 2, token.length - 2));
+  for (const token of text.split(/[^\p{L}\p{N}_]+/u)) {
+    if (token.length < 3 || STOP_WORDS.has(token)) continue;
+
+    if (part(token, want)) {
+      const hits = fits.filter((p) => p.includes(token));
+      if (hits.length === 1 && hits[0] === want) return true;
+    }
+    if (near(token, want)) {
+      const hits = fits.filter((p) => near(token, p) || p.includes(token));
+      if (hits.length === 1 && hits[0] === want) return true;
+    }
+  }
+  return false;
+}
+
+const CLEAR_WORDS = /(?<![\p{L}\p{N}_])(?:очист\p{L}*|сброс\p{L}*|обнул\p{L}*|clear|empty|reset|wipe)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:убери|удали|выкинь|remove)(?:\s+(?:из|from|the|list|списк\p{L}*|друз\p{L}*|вар\p{L}*|игнор\p{L}*|friends?|wars?|ignored?)){0,3}\s+(?:всех|everyone|everybody|all)(?![\p{L}\p{N}_])/iu;
+
 export const COMMAND_CHAIN = /[\s`]*(?:;|,|&&|\band\b)[\s`]*!(\w+)/gi;
 
-export function checkModelAnswer(answer: string, owner: string, allowed: ReadonlySet<string>, ownerClan = ""): Order | null {
+export function checkModelAnswer(answer: string, owner: string, allowed: ReadonlySet<string>, ownerClan = "", ownerText = "", players: readonly string[] = [], selfNames: readonly string[] = []): Order | null {
   let line = answer.trim().split("\n")[0].trim().replace(/^`+|`+$/g, "").trim();
 
   for (const m of line.matchAll(COMMAND_CHAIN)) {
@@ -92,6 +136,22 @@ export function checkModelAnswer(answer: string, owner: string, allowed: Readonl
     if (word === "d") return null;
   }
   if (!allowed.has(word)) return null;
+  if (word === "vote") return null;
+  if (word === "say" && rest.startsWith("/")) return null;
+  if (NICK_COMMANDS.has(word)) {
+    const arg = rest.replace(/^@/, "").trim();
+
+    const plain = rest === "" || rest === "-" || rest.toLowerCase() === "off" || (word === "goto" && /^(?:tele|teleport|tp|stop|-?\d+\s+-?\d+)$/i.test(rest));
+
+    if (!plain && !namedBy(arg, ownerText, owner, players, word === "goto" || word === "friend" ? selfNames : [])) return null;
+  }
+
+  const clanList = word === "clanwar" || word === "clanfriend";
+  if ((word === "war" || word === "friend" || word === "ignore" || clanList) && rest.toLowerCase() === "off" && !CLEAR_WORDS.test(ownerText)) return null;
+  if (clanList && rest !== "" && rest.toLowerCase() !== "off" && rest !== "-") {
+    const tag = rest.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (!new RegExp(`(?<![\\p{L}\\p{N}_])${tag}(?![\\p{L}\\p{N}_])`, "iu").test(ownerText)) return null;
+  }
 
   const named = rest.replace(/^@/, "").trim().replace(/\s+/g, " ").toLowerCase();
   if ((word === "target" || word === "target1" || word === "war" || word === "ignore") && named !== "" && named !== "-" && named !== "off" && owner.toLowerCase().replace(/\s+/g, " ").includes(named)) return null;
@@ -101,12 +161,12 @@ export function checkModelAnswer(answer: string, owner: string, allowed: Readonl
   return { command: line, reply: "ок" };
 }
 
-export async function modelOrder(text: string, owner: string, players: readonly string[], llms: readonly LlmConfig[], reference: string, allowed: ReadonlySet<string>, fetchImpl: typeof fetch = fetch, timeoutMs = 8000, state = "", ownerClan = ""): Promise<Order | null> {
+export async function modelOrder(text: string, owner: string, players: readonly string[], llms: readonly LlmConfig[], reference: string, allowed: ReadonlySet<string>, fetchImpl: typeof fetch = fetch, timeoutMs = 8000, state = "", ownerClan = "", selfNames: readonly string[] = []): Promise<Order | null> {
   const system = [
     "You turn an order that a DDNet player gives his block bot in the game chat into exactly one console command of that bot.",
     `The player giving the order is "${owner}"; "me", "I", "мне", "меня" mean him. Players on the server now: ${players.map((p) => JSON.stringify(p)).join(", ")}.`,
     ...(state !== "" ? [`The bot now: ${state}`] : []),
-    "The order may be in Russian, English or any other language, with typos or in translit.",
+    "The order may be in Russian, English or any other language, with typos or in translit. A player's nick in your command must be one the order names (a case ending or a typo at its end is fine); never take a nick from the player list that the order does not name. If the order names only a part of a nick, write that part exactly as the order has it.",
     "Answer with the one command line only, starting with !, nothing else. If no command fits, answer NONE.",
     "Exactly one command: never two joined with ';', ',', '&&' or 'and'.",
     "!friend <nick>, !war <nick> and !ignore <nick> put a player on that list, or take him off it if he is on it already. '!friend off', '!war off' and '!ignore off' empty the whole list: only when the order says to clear or empty the list.",
@@ -118,7 +178,7 @@ export async function modelOrder(text: string, owner: string, players: readonly 
   for (const llm of llms) {
     const answer = await ask(llm, system, text, fetchImpl, timeoutMs, true);
     if (answer === null) continue;
-    return checkModelAnswer(answer, owner, allowed, ownerClan);
+    return checkModelAnswer(answer, owner, allowed, ownerClan, text, players, selfNames);
   }
   return null;
 }

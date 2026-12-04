@@ -39,6 +39,8 @@ const TAKE = [
   "opponent.json",
   "run.bat",
   "run.sh",
+
+  "termux.sh",
   "run-gui.vbs",
   "DDNet AI.vbs",
   "DDNet AI.sh",
