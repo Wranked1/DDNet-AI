@@ -370,6 +370,10 @@ ${line(56)}
 
   const inputClock = lowCpuWanted(saved.inputClock);
 
+  const soloTour = lowCpuWanted(saved.soloTour);
+  const soloStart = lowCpuWanted(saved.soloStart);
+  const liveClock = lowCpuWanted(saved.liveClock);
+
   const mapBest = lowCpuWanted(saved.mapBest);
 
   const duoCoop = lowCpuWanted(saved.duoCoop);
@@ -488,6 +492,9 @@ ${line(56)}
     wbSideRetry,
     lagParity,
     inputClock,
+    ...(soloTour ? { soloTour: true } : {}),
+    ...(soloStart ? { soloStart: true } : {}),
+    ...(liveClock ? { liveClock: true } : {}),
     mapBest,
     duoCoop,
     ddraceTeamLock,
@@ -581,6 +588,7 @@ ${line(56)}
         wbSideRetry,
         lagParity,
         inputClock,
+        ...(liveClock ? { liveClock: true } : {}),
         mapBest,
         duoCoop,
         ddraceTeamLock,

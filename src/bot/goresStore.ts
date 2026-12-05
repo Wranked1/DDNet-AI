@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { FLAT_STRIDE, MAX_FLAT_STRIDE, flatStrideOf } from "../core/world.ts";
 import type { Collision } from "../core/collision.ts";
 import { WALK_OFF_MAX_TICKS, spawnPointsOf } from "../plan/duoStart.ts";
+import { MAX_CLOCK_BASE, clockworkOf, setClockBase } from "../core/clockwork.ts";
 import { DUO_DEATH_VERSION, DUO_SOLUTION_VERSION, DUO_TAPE_VERSION, DUO_WALKOFF_VERSION, PHYSICS_VERSION, TAPE_RUN_KEYS, duoVersionOf, POLISH_PASSES, SOLUTION_VERSION, MAX_DUO_ROUTE_TICKS, MAX_SECTION_TICKS, duoStitch, isPreNinjaRoute, sectionsWithStates } from "../plan/goresMap.ts";
 import type { DuoSection, DuoSolution, MapSolution, SolvedSection } from "../plan/goresMap.ts";
 import { writeJsonAtomic } from "./atomicWrite.ts";
@@ -88,6 +89,12 @@ function solutionOf(raw: unknown): MapSolution | null {
     if (o.polish !== undefined && !isIdx(o.polish)) return null;
 
     if (o.shots !== undefined && !isIdx(o.shots)) return null;
+
+    if (o.clockBase !== undefined && !(isIdx(o.clockBase) && o.clockBase <= MAX_CLOCK_BASE)) return null;
+
+    if (o.clockOut !== undefined && typeof o.clockOut !== "boolean") return null;
+
+    if (o.clockEvery !== undefined && !(isIdx(o.clockEvery) && o.clockEvery >= 1)) return null;
     return raw as MapSolution;
   } catch {
     return null;
@@ -206,8 +213,18 @@ export function decodeDuo(text: string, col: Collision): DuoSolution | null {
     const wo = o.walkOff as { spawn?: { x?: unknown; y?: unknown }; dir?: unknown; ticks?: unknown } | undefined;
     if (wo !== undefined && !(typeof wo === "object" && wo !== null && typeof wo.spawn === "object" && wo.spawn !== null && isIdx(wo.spawn.x) && isIdx(wo.spawn.y) && (wo.dir === 1 || wo.dir === -1) && isIdx(wo.ticks) && wo.ticks >= 2 && wo.ticks <= WALK_OFF_MAX_TICKS && wo.ticks % 2 === 0 && Object.keys(wo).length === 3 && Object.keys(wo.spawn).length === 2)) return null;
     if (wo !== undefined && !spawnPointsOf(col).some((p) => p.x === (wo.spawn as { x: number }).x && p.y === (wo.spawn as { y: number }).y)) return null;
+    if (o.clockBase !== undefined && !(isIdx(o.clockBase) && o.clockBase <= MAX_CLOCK_BASE)) return null;
     const sol = { ...o, sections: (o.sections as Omit<DuoSection, "inputs">[]).map((sec) => ({ ...sec, inputs: [[], []] })) } as unknown as DuoSolution;
-    const st = duoStitch(col, sol);
+
+    const clock = clockworkOf(col);
+    const keep = clock?.base ?? 0;
+    if (clock !== null && sol.clockBase !== undefined) setClockBase(col, sol.clockBase);
+    let st: ReturnType<typeof duoStitch>;
+    try {
+      st = duoStitch(col, sol);
+    } finally {
+      if (clock !== null) setClockBase(col, keep);
+    }
 
     if (isPreNinjaRoute(col, sol.sections, 2)) sol.sections = sectionsWithStates(sol.sections, st.states, st.gateAt, 2 * flatStrideOf(col));
     sol.sections.forEach((sec, i) => {
@@ -240,6 +257,16 @@ export function saveDuo(dir: string, key: string, sol: DuoSolution): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+export function solutionStamp(dir: string, key: string): string | null {
+  try {
+    if (!KEY_OK.test(key)) return null;
+    const st = statSync(join(dir, `${key}.json`));
+    return `${st.mtimeMs} ${st.size} ${st.ino}`;
+  } catch {
+    return null;
   }
 }
 

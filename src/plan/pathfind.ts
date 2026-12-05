@@ -20,7 +20,7 @@ export type PathMinSpeed = { dx: number; dy: number; v: number };
 
 export type CargoRestGoal = { row: number; x0: number; x1: number; stop?: true }[];
 
-export type PathGoal = { zone: readonly TileBox[]; spots: readonly { tx: number; ty: number }[]; stop: boolean; enter?: boolean; thaw?: boolean; pass?: boolean; tele?: boolean; checkIn?: boolean; field?: Float64Array; beyond?: PathBeyond; minSpeed?: PathMinSpeed; fieldOpen?: { door: number; field: Float64Array }; cargoRest?: CargoRestGoal; carrierZone?: readonly TileBox[]; cargoAlone?: true; cargoHeld?: true; carrierStop?: true; switchOff?: number; partnerPass?: true };
+export type PathGoal = { zone: readonly TileBox[]; spots: readonly { tx: number; ty: number }[]; stop: boolean; enter?: boolean; thaw?: boolean; pass?: boolean; tele?: boolean; checkIn?: boolean; frozenIn?: boolean; field?: Float64Array; beyond?: PathBeyond; minSpeed?: PathMinSpeed; fieldOpen?: { door: number; field: Float64Array }; cargoRest?: CargoRestGoal; carrierZone?: readonly TileBox[]; cargoAlone?: true; cargoHeld?: true; carrierStop?: true; switchOff?: number; partnerPass?: true };
 
 const TILE = 32;
 const HALF = PHYSICAL_SIZE / 2;
@@ -357,7 +357,8 @@ export function* buildFieldGen(col: Collision, goal: PathGoal, v: number, nearU:
 
       const x = i % TW;
       const y = (i - x) / TW;
-      if (solidT(x, y) || deathT(x, y) || freezeT(x, y)) continue;
+
+      if (solidT(x, y) || deathT(x, y) || (freezeT(x, y) && (goal.frozenIn !== true || col.isDeepFreeze(x * TILE + 16, y * TILE + 16)))) continue;
       entrance[i] = 1;
       mine.push(i);
     }
@@ -514,7 +515,7 @@ export function* prepareTablesGen(col: Collision): Generator<void, void, void> {
   }
 }
 function fieldKey(goal: PathGoal, v: number, deadWall: boolean): string {
-  return `${goal.enter === true ? "enter|" : ""}${goal.pass === true ? "pass|" : ""}${goal.thaw === true ? "thaw|" : ""}${goal.tele === true ? "tele|" : ""}${goal.checkIn === true ? "cin|" : ""}${deadWall ? "wall|" : ""}${v}|${goal.zone.map((b) => `${b.x0},${b.y0},${b.x1},${b.y1}`).join(";")}|${goal.spots.map((s) => `${s.tx},${s.ty}`).join(";")}`;
+  return `${goal.enter === true ? "enter|" : ""}${goal.pass === true ? "pass|" : ""}${goal.thaw === true ? "thaw|" : ""}${goal.tele === true ? "tele|" : ""}${goal.checkIn === true ? "cin|" : ""}${goal.frozenIn === true ? "fin|" : ""}${deadWall ? "wall|" : ""}${v}|${goal.zone.map((b) => `${b.x0},${b.y0},${b.x1},${b.y1}`).join(";")}|${goal.spots.map((s) => `${s.tx},${s.ty}`).join(";")}`;
 }
 export function fieldOf(col: Collision, goal: PathGoal, v: number, deadWall = false): Float64Array {
   return drain(fieldOfGen(col, goal, v, deadWall));

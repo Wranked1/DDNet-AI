@@ -73,6 +73,8 @@ export class Light {
 
   readonly steady: boolean;
 
+  readonly onMover: boolean;
+
   private off = 0;
   private n = 0;
 
@@ -99,7 +101,8 @@ export class Light {
     this.angularSpeed = angularSpeed;
     this.speed0 = speed;
     this.curve0 = curve;
-    this.steady = angularSpeed === 0 && speed === 0 && moverAt(col, this.x0, this.y0) === null;
+    this.onMover = moverAt(col, this.x0, this.y0) !== null;
+    this.steady = angularSpeed === 0 && speed === 0 && !this.onMover;
 
     this.rot0 = F(F(PI_F / 4) * side);
     this.st = { x: this.x0, y: this.y0, r: this.rot0, cl: curve, speed, lengthL: 0, coreX: 0, coreY: 0 };
@@ -137,6 +140,51 @@ export class Light {
 
   get kept(): number {
     return this.n;
+  }
+
+  prefetch(col: Collision, e: number, steps: number): boolean {
+    if (this.steady) return true;
+    const e0 = Math.max(0, e - LIGHT_SLACK);
+    if (e0 >= this.off && e0 <= this.off + this.n - 1 + 2 * LIGHT_SLACK) return true;
+
+    const k = Math.min(Math.floor(e0 / LIGHT_CHECKPOINT), this.checkpoints.length - 1);
+    if (this.stE > e0 || this.stE < k * LIGHT_CHECKPOINT) {
+      this.st = { ...this.checkpoints[k] };
+      this.stE = k * LIGHT_CHECKPOINT;
+    }
+    for (let i = 0; i < steps && this.stE < e0; i++) this.advance(col);
+
+    this.off = this.stE;
+    this.n = 0;
+    this.keep(0);
+    return this.stE >= e0;
+  }
+
+  growthPeriod(): { from: number; period: number } | null {
+    if (this.steady) return { from: 1, period: 1 };
+    if (this.angularSpeed !== 0 || this.onMover) return null;
+    let cl = this.curve0;
+    let speed = this.speed0;
+    let lengthL = 0;
+    const seen = new Map<string, number>();
+
+    for (let e = 0; e < 100_000; e++) {
+      const key = `${cl},${speed},${lengthL}`;
+      const before = seen.get(key);
+      if (before !== undefined) return { from: Math.max(1, before), period: e - before };
+      seen.set(key, e);
+      if ((cl >= this.length && speed > 0) || (cl <= 0 && speed < 0)) speed = -speed;
+      cl += speed * LIGHT_EVAL_TICKS + lengthL;
+      lengthL = 0;
+      if (cl > this.length) {
+        lengthL = cl - this.length;
+        cl = this.length;
+      } else if (cl < 0) {
+        lengthL = 0 + cl;
+        cl = 0;
+      }
+    }
+    return null;
   }
 
   private at(col: Collision, e: number): number {
@@ -316,7 +364,7 @@ export function intersectNoLaser(col: Collision, x0: number, y0: number, x1: num
 
 export const BULLET_REACH = F(PHYSICAL_SIZE + F(1.0));
 
-function calcPos32(px: number, py: number, dx: number, dy: number, curvature: number, speed: number, time: number): Vec2 {
+export function calcPos32(px: number, py: number, dx: number, dy: number, curvature: number, speed: number, time: number): Vec2 {
   const t = F(time * speed);
   return { x: F(px + F(dx * t)), y: F(F(py + F(dy * t)) + F(F(curvature / 10000) * F(t * t))) };
 }
@@ -330,6 +378,8 @@ function gameLayerClipped32(col: Collision, x: number, y: number): boolean {
 type BulletState = { x: number; y: number; dx: number; dy: number; startTick: number };
 
 const BULLET_LOOP_CAP = 200_000;
+
+const BULLET_SLICE_DIV = 100;
 const BULLET_SLACK = 4096;
 const BULLET_CHECKPOINT = 65536;
 
@@ -407,6 +457,50 @@ export class CrazyBullet {
     return this.n;
   }
 
+  prefetch(col: Collision, serverTick: number, steps: number): boolean {
+    if (!this.free) {
+
+      if (this.loopLength === 0 && this.starts !== null) {
+        this.fill(col, Math.min(BULLET_LOOP_CAP, this.off + this.n - 1 + steps));
+        if (this.loopLength === 0 && this.off + this.n - 1 < BULLET_LOOP_CAP) return false;
+      }
+      const t = this.fold(serverTick);
+      if (this.loopLength > 0 || t < this.off + this.n) return true;
+
+      this.free = true;
+      return false;
+    }
+    const t = this.fold(serverTick);
+    const t0 = Math.max(1, t - BULLET_SLACK);
+    if (t0 >= this.off && t0 <= this.off + this.n - 1 + 2 * BULLET_SLACK) return true;
+    const k = Math.min(Math.floor((t0 - 1) / BULLET_CHECKPOINT), this.checkpoints.length - 1);
+    if (this.stT >= t0 || this.stT < k * BULLET_CHECKPOINT) {
+      this.st = { ...this.checkpoints[k] };
+      this.stT = k * BULLET_CHECKPOINT;
+    }
+    for (let i = 0; i < steps && this.stT < t0 - 1; i++) this.tick(col, false);
+
+    this.off = this.stT + 1;
+    this.n = 0;
+    return this.stT >= t0 - 1;
+  }
+
+  get loopKnown(): boolean {
+    return this.starts === null || this.free;
+  }
+
+  followLoop(col: Collision, steps: number): boolean {
+    if (this.loopKnown) return true;
+    this.fill(col, Math.min(BULLET_LOOP_CAP, this.off + this.n - 1 + steps));
+    return this.loopKnown;
+  }
+
+  loopPeriod(col: Collision): { from: number; period: number } | null {
+    this.rowOf(col, BULLET_LOOP_CAP);
+    if (this.random || this.loopLength === 0) return null;
+    return { from: this.loopFrom + 1, period: this.loopLength };
+  }
+
   rowOf(col: Collision, serverTick: number): number {
     let t = this.fold(serverTick);
     if (!this.free && t >= this.off + this.n) {
@@ -476,6 +570,10 @@ export class CrazyBullet {
     return this.colY[row];
   }
 
+  teleOutsAt(col: Collision, row: number): readonly Vec2[] {
+    return weaponTeleOuts(col, { x: this.prevX[row], y: this.prevY[row] }, { x: this.curX[row], y: this.curY[row] });
+  }
+
   private fill(col: Collision, upTo: number): void {
     while (this.off + this.n <= upTo) {
       if (this.tick(col, true)) return;
@@ -520,27 +618,13 @@ export class CrazyBullet {
       started = true;
     }
 
-    const tt = col.teleType;
-    const tn = col.teleNumber;
-    if (tt !== undefined && tn !== undefined) {
-      const ddx = F(prev.x - cur.x);
-      const ddy = F(prev.y - cur.y);
-      const at = F(Math.sqrt(F(F(ddx * ddx) + F(ddy * ddy)))) === 0 ? cur : prev;
-      const nx = clampInt(Math.trunc(Math.trunc(at.x) / 32), 0, col.width - 1);
-      const ny = clampInt(Math.trunc(Math.trunc(at.y) / 32), 0, col.height - 1);
-      const idx = ny * col.width + nx;
-
-      const z = tt[idx] === (col.rules.oldTeleportWeapons ? TILE_TELEIN : TILE_TELEINWEAPON) ? tn[idx] : 0;
-      if (z !== 0) {
-        const outs = col.teleOutsFor(z);
-        if (outs.length > 0) {
-          if (outs.length > 1) this.random = true;
-          s.x = F(outs[0].x);
-          s.y = F(outs[0].y);
-          s.startTick = t;
-          started = true;
-        }
-      }
+    const outs = weaponTeleOuts(col, prev, cur);
+    if (outs.length > 0) {
+      if (outs.length > 1) this.random = true;
+      s.x = F(outs[0].x);
+      s.y = F(outs[0].y);
+      s.startTick = t;
+      started = true;
     }
     this.stT = t;
     if (t % BULLET_CHECKPOINT === 0 && t / BULLET_CHECKPOINT === this.checkpoints.length) this.checkpoints.push({ ...s });
@@ -577,6 +661,21 @@ export class CrazyBullet {
     h.set(this.hit);
     this.hit = h;
   }
+}
+
+const NO_TELE_OUTS: readonly Vec2[] = Object.freeze([]);
+function weaponTeleOuts(col: Collision, prev: Vec2, cur: Vec2): readonly Vec2[] {
+  const tt = col.teleType;
+  const tn = col.teleNumber;
+  if (tt === undefined || tn === undefined) return NO_TELE_OUTS;
+  const ddx = F(prev.x - cur.x);
+  const ddy = F(prev.y - cur.y);
+  const at = F(Math.sqrt(F(F(ddx * ddx) + F(ddy * ddy)))) === 0 ? cur : prev;
+  const nx = clampInt(Math.trunc(Math.trunc(at.x) / 32), 0, col.width - 1);
+  const ny = clampInt(Math.trunc(Math.trunc(at.y) / 32), 0, col.height - 1);
+  const idx = ny * col.width + nx;
+  const z = tt[idx] === (col.rules.oldTeleportWeapons ? TILE_TELEIN : TILE_TELEINWEAPON) ? tn[idx] : 0;
+  return z === 0 ? NO_TELE_OUTS : col.teleOutsFor(z);
 }
 
 function key(s: BulletState): string {
@@ -640,6 +739,22 @@ export class Slider {
 
   get kept(): number {
     return this.n;
+  }
+
+  prefetch(col: Collision, e: number, steps: number): boolean {
+    if (this.steady) return true;
+    const e0 = Math.max(0, e - LIGHT_SLACK);
+    if (e0 >= this.off && e0 <= this.off + this.n - 1 + 2 * LIGHT_SLACK) return true;
+    const k = Math.min(Math.floor(e0 / LIGHT_CHECKPOINT), this.checkpoints.length - 1);
+    if (this.stE > e0 || this.stE < k * LIGHT_CHECKPOINT) {
+      this.st = { ...this.checkpoints[k] };
+      this.stE = k * LIGHT_CHECKPOINT;
+    }
+    for (let i = 0; i < steps && this.stE < e0; i++) this.advance(col);
+    this.off = this.stE;
+    this.n = 0;
+    this.keep(0);
+    return this.stE >= e0;
   }
 
   private at(col: Collision, e: number): number {
@@ -917,6 +1032,38 @@ export class Clockwork {
     }
     return n;
   }
+
+  prefetch(col: Collision, serverTick: number, steps: number, ms = 0, now: () => number = () => performance.now()): boolean {
+    const e = Light.evalAt(serverTick);
+    const until = now() + ms;
+
+    let worked = false;
+    const slice = (f: () => boolean): boolean => {
+      for (let first = true; ; first = false) {
+        if (f()) {
+          if (!first) worked = true;
+          return !(worked && now() >= until);
+        }
+        worked = true;
+        if (now() >= until) return false;
+      }
+    };
+    for (const l of this.lights) if (!slice(() => l.prefetch(col, e, steps))) return false;
+
+    const bulletSteps = Math.max(1, Math.floor(steps / BULLET_SLICE_DIV));
+    for (const b of this.bullets) if (!slice(() => b.prefetch(col, serverTick, bulletSteps))) return false;
+    for (const d of this.draggers) if (!slice(() => d.prefetch(col, e, steps))) return false;
+    for (const s of this.pickupSliders.values()) if (!slice(() => s.prefetch(col, e, steps))) return false;
+    for (const g of this.guns) if (!slice(() => g.prefetch(col, e, steps))) return false;
+    return true;
+  }
+
+  followLoops(col: Collision, steps: number, ms = 0, now: () => number = () => performance.now()): boolean {
+    const until = now() + ms;
+    const bulletSteps = Math.max(1, Math.floor(steps / BULLET_SLICE_DIV));
+    for (const b of this.bullets) while (!b.followLoop(col, bulletSteps)) if (now() >= until) return false;
+    return true;
+  }
 }
 
 function bulletsOfLayer(col: Collision, type: Uint8Array, flags: Uint8Array, numbers: Uint8Array | undefined, layer: number, out: CrazyBullet[]): void {
@@ -1059,10 +1206,26 @@ export function setClockworkFull(on: boolean): void {
   clockworkFull = on;
 }
 
+const liveFull = new WeakSet<Collision>();
+
+export function setClockworkLive(col: Collision, on: boolean): void {
+  if (on) liveFull.add(col);
+  else liveFull.delete(col);
+}
+
+export function clockworkFullFor(col: Collision, live = false): boolean {
+  return clockworkFull || (live && liveFull.has(col));
+}
+
 export const MAX_CLOCK_BASE = 10 * 86400 * SERVER_TICK_SPEED;
 
 export function setClockBase(col: Collision, base: number): void {
   if (!(Number.isInteger(base) && base >= 0 && base <= MAX_CLOCK_BASE)) throw new RangeError(`clock base ${base}: a whole number from 0 to ${MAX_CLOCK_BASE} (10 days of ticks)`);
   const clock = clockworkOf(col);
   if (clock !== null) clock.base = base;
+}
+
+export function resetClockBase(col: Collision): void {
+  const clock = clockworkOf(col);
+  if (clock !== null) clock.base = clock.steady ? LIGHT_EVAL_TICKS : 0;
 }

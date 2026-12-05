@@ -1,11 +1,14 @@
+import { pickupsOf } from "../core/collision.ts";
 import type { Collision } from "../core/collision.ts";
 import { laserOrderOpen } from "../core/clockwork.ts";
-import { TILE_JETPACK_ENABLE, TILE_TELEIN, TILE_TELEINEVIL } from "../core/tuning.ts";
-import { WEAPON_GRENADE, WEAPON_SHOTGUN } from "../core/types.ts";
+import { TILE_ENTITY_WEAPON_GRENADE, TILE_ENTITY_WEAPON_LASER, TILE_ENTITY_WEAPON_SHOTGUN, TILE_JETPACK_ENABLE, TILE_TELEIN, TILE_TELEINEVIL } from "../core/tuning.ts";
+import { WEAPON_GRENADE, WEAPON_LASER, WEAPON_SHOTGUN } from "../core/types.ts";
 import { FLAT_JETPACK, FLAT_WEAPON_GOT } from "../core/world.ts";
 import { TILE_CP_FIRST, TILE_CP_LAST, front } from "./goresCourse.ts";
 import type { Course } from "./goresCourse.ts";
-import type { CourseSource, SolverOpts } from "./goresMap.ts";
+import type { CourseSource, MapSolution, SolverOpts } from "./goresMap.ts";
+import { COURSE_TOUCH_SETS } from "./goresMap.ts";
+import { TILE_START } from "./race.ts";
 import { LAUNCH_SPAN_MAX_TILES, LAUNCH_SPAN_TILES, anchoredAlong, anchorlessSpans } from "./launch.ts";
 import { shotgunTilesOf } from "./pathfind.ts";
 import { shotgunNearCourse, weaponGatesOf } from "./raceCourse.ts";
@@ -427,6 +430,240 @@ export function soloWalkStep(end: SoloRunEnd, at: number, wall: SoloWallState | 
   for (const x of pick.skipped) passed.add(x.name);
   if (pick.rung === null) return { kind: "stands", wall: w, budget: false, skipped: pick.skipped };
   return { kind: "next", wall: w, next: ladder.indexOf(pick.rung), skipped: pick.skipped };
+}
+
+export const SOLO_TOUR_TRIES = 4;
+export const SOLO_TOUR_AHEAD = 24;
+export const SOLO_TOUR_MAX = 3;
+export const SOLO_TOUR_TICKS = 200_000_000;
+export type SoloTourWeapon = "grenade" | "shotgun" | "laser";
+export type SoloTourPickup = { tile: number; weapon: SoloTourWeapon };
+const SOLO_TOUR_WEAPON: Record<SoloTourWeapon, number> = { grenade: WEAPON_GRENADE, shotgun: WEAPON_SHOTGUN, laser: WEAPON_LASER };
+
+export function soloTourPickups(col: Collision, laser = false): SoloTourPickup[] {
+  const grenadeOnly = laserOrderOpen(col);
+  const out = new Map<number, SoloTourWeapon>();
+  for (const p of pickupsOf(col).list) {
+    const weapon: SoloTourWeapon | null = p.tile === TILE_ENTITY_WEAPON_GRENADE ? "grenade" : grenadeOnly ? null : p.tile === TILE_ENTITY_WEAPON_SHOTGUN ? "shotgun" : p.tile === TILE_ENTITY_WEAPON_LASER && laser ? "laser" : null;
+    if (weapon === null || p.moving || p.number > 0) continue;
+    const tile = Math.floor(p.y / 32) * col.width + Math.floor(p.x / 32);
+    if (!out.has(tile)) out.set(tile, weapon);
+  }
+  return [...out].sort((a, b) => a[0] - b[0]).map(([tile, weapon]) => ({ tile, weapon }));
+}
+
+export function soloTourDue(next: SoloRung | null, ladder: readonly SoloRung[] = SOLO_LADDER): boolean {
+  if (next === null) return true;
+  const first = ladder.findIndex((r) => r.flight !== "off");
+  const at = ladder.findIndex((r) => r.name === next.name);
+  return first >= 0 && at >= first;
+}
+
+export type SoloTour<S extends SoloTourCourse = CourseSource> = { touch: number[][]; source: S; pickup: SoloTourPickup; leaves: number; at: number; cross: number; said: string };
+
+export type SoloTourCourse = { course: Pick<Course, "path" | "vias"> };
+
+export function soloTourWeaponLost(col: Collision, path: readonly number[], from: number, to: number): string | null {
+  const r = col.rules;
+  if (!r.teleportLoseWeapons && !r.resetPickups) return null;
+  const W = col.width;
+  for (let i = Math.max(0, from); i <= Math.min(path.length - 1, to); i++) {
+    const px = (path[i] % W) * 32 + 16;
+    const py = Math.floor(path[i] / W) * 32 + 16;
+    const tele = r.teleportLoseWeapons ? col.teleAt(px, py).type : 0;
+    if (tele === TILE_TELEIN || tele === TILE_TELEINEVIL) return `the server takes it at the teleporter at path ${i} (sv_teleport_lose_weapons)`;
+    if (r.resetPickups && (col.getTileIndex(px, py) === TILE_START || col.getFrontTileIndex(px, py) === TILE_START)) return `the server takes it on the start tile at path ${i} (sv_reset_pickups)`;
+  }
+  return null;
+}
+
+export function soloTourPick<S extends SoloTourCourse = CourseSource>(col: Collision, course: Pick<Course, "path" | "width">, end: ArrayLike<number> | null, wallAt: number, touch: readonly (readonly number[])[], build: (touch: number[][]) => S | { why: string }, opts: { laser?: boolean; banned?: ReadonlySet<number> } = {}): SoloTour<S> | { why: string } {
+  const W = course.width;
+  const at = (t: number): string => `(${t % W},${Math.floor(t / W)})`;
+  const got = end === null ? 0 : end[FLAT_WEAPON_GOT];
+  const touched = new Set(touch.flat());
+  const wt = course.path[Math.max(0, Math.min(course.path.length - 1, wallAt))];
+  const far = (t: number): number => Math.max(Math.abs((t % W) - (wt % W)), Math.abs(Math.floor(t / W) - Math.floor(wt / W)));
+  const free = soloTourPickups(col, opts.laser === true).filter((p) => ((got >> SOLO_TOUR_WEAPON[p.weapon]) & 1) === 0 && !touched.has(p.tile) && opts.banned?.has(p.tile) !== true);
+  if (free.length === 0) return { why: "no weapon pickup that the route does not hold and no tour has touched or given up" };
+  const cands = free.sort((a, b) => far(a.tile) - far(b.tile) || a.tile - b.tile).slice(0, SOLO_TOUR_TRIES);
+
+  const left = course.path.length - Math.max(0, wallAt) - SOLO_TOUR_AHEAD;
+  let best: SoloTour<S> | null = null;
+  let bestDetour = Infinity;
+  const whys: string[] = [];
+  for (const p of cands) {
+    const name = `the ${p.weapon} at ${at(p.tile)}`;
+    const sets = [...touch.map((set) => [...set]), [p.tile]];
+    const s = build(sets);
+    if ("why" in s) {
+      whys.push(`${name}: no course (${String(s.why)})`);
+      continue;
+    }
+    const path = s.course.path;
+    const via = (s.course.vias ?? []).find((w) => path[w.at] === p.tile);
+    if (via === undefined) {
+      whys.push(`${name}: no way to its tile`);
+      continue;
+    }
+    let leaves = 0;
+    while (leaves < path.length && leaves < course.path.length && path[leaves] === course.path[leaves]) leaves++;
+    if (leaves > wallAt + SOLO_TOUR_AHEAD) {
+      whys.push(`${name}: behind the wall (its course is the old one up to path ${leaves})`);
+      continue;
+    }
+    const detour = Math.max(0, via.at - leaves);
+    if (best !== null && bestDetour <= detour) continue;
+    const said = `the pickup tour: ${name}, ${far(p.tile)} tiles from the wall's tile ${at(wt)}: its course leaves the path at ${leaves} and touches the pickup at ${via.at} (path ${course.path.length} -> ${path.length})`;
+    const crossAt = Math.max(via.at + 1, path.length - left);
+    const cross = left > 0 && crossAt < path.length ? crossAt : -1;
+    const lost = soloTourWeaponLost(col, path, via.at, cross >= 0 ? cross : path.length - 1);
+    if (lost !== null) {
+      whys.push(`${name}: ${lost}`);
+      continue;
+    }
+    best = { touch: sets, source: s, pickup: p, leaves, at: via.at, cross, said };
+    bestDetour = detour;
+  }
+  return best ?? { why: whys.join("; ") };
+}
+
+export const SOLO_TOUR_ROCKET_P = 0.05;
+export type SoloLocal = { exploreOpts?: NonNullable<SolverOpts["exploreOpts"]>; frozenPass?: boolean; said: string };
+export class SoloTourPlan<S extends SoloTourCourse = CourseSource> {
+  touch: number[][];
+  tours = 0;
+
+  private at = -1;
+  private toured = false;
+
+  private readonly banned = new Set<number>();
+  private open: { touch: number[][]; at: number; toured: boolean; tile: number; cross: number; sim0: number } | null = null;
+  private spent = 0;
+  private readonly budget: number;
+  private readonly none = new Set<number>();
+  private next: SoloTour<S> | null = null;
+  private readonly col: Collision;
+  private readonly build: (touch: number[][]) => S | { why: string };
+  private readonly o: { laser?: boolean; onNone?: (wallAt: number, why: string) => void };
+  constructor(col: Collision, build: (touch: number[][]) => S | { why: string }, opts: { touch?: readonly (readonly number[])[]; course?: Pick<Course, "path" | "vias">; laser?: boolean; ticks?: number; scale?: number; onNone?: (wallAt: number, why: string) => void } = {}) {
+    this.col = col;
+    this.build = build;
+    this.o = opts;
+    this.budget = (opts.ticks ?? SOLO_TOUR_TICKS) * (opts.scale ?? 1);
+    this.touch = (opts.touch ?? []).map((set) => [...set]);
+
+    const lastSet = this.touch[this.touch.length - 1];
+    if (lastSet !== undefined && opts.course !== undefined) {
+      const path = opts.course.path;
+      const via = (opts.course.vias ?? []).filter((w) => lastSet.includes(path[w.at])).pop();
+      if (via !== undefined) {
+        this.at = via.at;
+        this.toured = true;
+      }
+    }
+  }
+
+  turn(course: Pick<Course, "path" | "width">, wall: SoloWallState, route: MapSolution, next: SoloRung | null): string {
+    if (this.tours >= SOLO_TOUR_MAX || this.none.has(wall.at) || !soloTourDue(next)) return "";
+    const last = route.sections[route.sections.length - 1];
+    const reach = last === undefined ? -1 : last.to;
+    const no = (why: string): string => {
+      this.none.add(wall.at);
+      this.o.onNone?.(wall.at, why);
+      return "";
+    };
+    if (reach < this.at) return no(`the route has not reached the last tour's pickup at path ${this.at}`);
+
+    if (this.open !== null && this.open.cross >= 0 && reach >= this.open.cross) this.open = null;
+    if (this.open !== null) return no("the tour the run is on has not crossed the wall it was taken at");
+    if (this.spent >= this.budget) return no(`the tours' ${(this.budget / 1e6).toFixed(1)}M counted ticks are spent`);
+    if (this.touch.length >= COURSE_TOUCH_SETS) return no(`the course has ${this.touch.length} touched sets, as many as a stored recipe holds`);
+    const t = soloTourPick(this.col, course, last === undefined ? null : last.endState, Math.max(wall.at, reach), this.touch, this.build, { laser: this.o.laser === true, banned: this.banned });
+    if ("why" in t) return no(t.why);
+    this.next = t;
+    return t.said;
+  }
+
+  local(at: number, frozen: boolean): SoloLocal | null {
+    if (!this.toured || this.at < 0 || at < this.at) return null;
+    return { exploreOpts: { rocketP: SOLO_TOUR_ROCKET_P }, ...(frozen ? { frozenPass: true } : {}), said: `the tour's own: rocket jumps${frozen ? ", the frozen pass" : ""}` };
+  }
+
+  get pickupAt(): number {
+    return this.at;
+  }
+
+  over(sim: number, reach: number): string {
+    const o = this.open;
+    if (o === null) return "";
+    if (o.cross >= 0 && reach >= o.cross) {
+      this.open = null;
+      return "";
+    }
+    return this.spent + sim - o.sim0 > this.budget ? `the pickup tour has not crossed the wall it was taken at and the tours' ${(this.budget / 1e6).toFixed(1)}M counted ticks are spent` : "";
+  }
+
+  back(sim: number, route: Pick<MapSolution, "complete" | "sections">): boolean {
+    const o = this.open;
+    if (o === null) return false;
+    this.open = null;
+    const last = route.sections[route.sections.length - 1];
+    if (route.complete || (o.cross >= 0 && last !== undefined && last.to >= o.cross)) return false;
+    this.spent += Math.max(0, sim - o.sim0);
+    this.banned.add(o.tile);
+    this.touch = o.touch;
+    this.at = o.at;
+    this.toured = o.toured;
+    this.none.clear();
+    this.next = null;
+    return true;
+  }
+
+  take(sim = 0): SoloTour<S> | null {
+    const t = this.next;
+    this.next = null;
+    if (t === null) return null;
+    this.open = { touch: this.touch, at: this.at, toured: this.toured, tile: t.pickup.tile, cross: t.cross, sim0: sim };
+    this.tours++;
+    this.toured = true;
+    this.touch = t.touch;
+    this.at = t.at;
+    this.none.clear();
+    return t;
+  }
+}
+
+export type SoloTourLeg<S extends SoloTourCourse> = { source: S; resume: MapSolution | null; prefix: boolean; tour: SoloTour<S> | null };
+export type SoloTourEnd<S extends SoloTourCourse> = { sol: MapSolution; source: S; capped: boolean };
+export type SoloTourHooks<S extends SoloTourCourse> = { sim?: () => number; capped?: () => boolean; onBack?: (tour: SoloTour<S>, route: MapSolution, to: S) => void };
+const tourLeg = <S extends SoloTourCourse>(t: SoloTour<S>, route: MapSolution): SoloTourLeg<S> => ({ source: t.source, resume: route.sections.length > 0 ? { ...route, ladder: undefined } : null, prefix: true, tour: t });
+export function* soloTourRun<S extends SoloTourCourse, Y>(plan: SoloTourPlan<S> | null, first: { source: S; resume: MapSolution | null }, walk: (leg: SoloTourLeg<S>) => Generator<Y, MapSolution, void>, hooks: SoloTourHooks<S> = {}): Generator<Y, SoloTourEnd<S>, void> {
+  const sim = (): number => hooks.sim?.() ?? 0;
+  let leg: SoloTourLeg<S> = { source: first.source, resume: first.resume, prefix: false, tour: null };
+
+  let before: { leg: SoloTourLeg<S>; route: MapSolution; tour: SoloTour<S> } | null = null;
+  const asked = plan === null || first.resume === null ? null : plan.take(sim());
+  if (asked !== null && first.resume !== null) {
+    before = { leg, route: first.resume, tour: asked };
+    leg = tourLeg(asked, first.resume);
+  }
+  for (;;) {
+    const sol: MapSolution = yield* walk(leg);
+    const next = plan === null ? null : plan.take(sim());
+    if (next !== null) {
+      before = { leg, route: sol, tour: next };
+      leg = tourLeg(next, sol);
+      continue;
+    }
+    if (plan === null || before === null || !plan.back(sim(), sol)) return { sol, source: leg.source, capped: false };
+    const b: { leg: SoloTourLeg<S>; route: MapSolution; tour: SoloTour<S> } = before;
+    before = null;
+    hooks.onBack?.(b.tour, sol, b.leg.source);
+    if (hooks.capped?.() === true) return { sol: b.route, source: b.leg.source, capped: true };
+
+    leg = { source: b.leg.source, resume: b.route.sections.length > 0 ? b.route : b.leg.resume, prefix: b.leg.prefix, tour: null };
+  }
 }
 
 export function soloPastWall(along: ArrayLike<number>, tiles: number): (at: number, wallAt: number) => boolean {

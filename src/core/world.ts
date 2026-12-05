@@ -14,7 +14,7 @@ import type { EntityWorld, LaserState2, ProjectileState2 } from "./projectile.ts
 import { fl, float32 } from "./float.ts";
 import { Laser, Projectile, isGameLayerClipped } from "./projectile.ts";
 import { FNG2_RULES, NO_TEAM, SPIKE_PRIORITY, isWrongSpike } from "./fng.ts";
-import { BULLET_REACH, DRAGGER_STILL, LAYER_SWITCH, LIGHT_EVAL_TICKS, LIGHT_REACH, Light, MAX_FLAT_DRAGGERS, MAX_FLAT_GUNS, MAX_PLASMA_SLOTS, PLASMA_ACCEL, PLASMA_LIFE, PLASMA_MAX_RATE, clockworkFull, clockworkOf, draggerBlocked, telegunInPlay } from "./clockwork.ts";
+import { BULLET_REACH, DRAGGER_STILL, LAYER_SWITCH, LIGHT_EVAL_TICKS, LIGHT_REACH, Light, MAX_FLAT_DRAGGERS, MAX_FLAT_GUNS, MAX_PLASMA_SLOTS, PLASMA_ACCEL, PLASMA_LIFE, PLASMA_MAX_RATE, clockworkFullFor, clockworkOf, draggerBlocked, telegunInPlay } from "./clockwork.ts";
 import type { Clockwork, CrazyBullet, Dragger, Gun, Slider } from "./clockwork.ts";
 import type { FngRules } from "./fng.ts";
 
@@ -464,6 +464,35 @@ export function plasmaFlatOffsetOf(col: Collision): number {
   return n === 0 ? -1 : flatStrideOf(col) - n - (telegunInPlay(col) ? 1 : 0);
 }
 
+export function clockFlatSpansOf(col: Collision): [number, number][] {
+  const out: [number, number][] = [];
+  const dg = draggerFlatOffsetOf(col);
+  if (dg >= 0) out.push([dg, dg + draggerCountOf(col)]);
+  const pg = plasmaFlatOffsetOf(col);
+  if (pg >= 0) out.push([pg, pg + plasmaBlockOf(col)]);
+  return out;
+}
+
+export function clockUsedOf(col: Collision, states: Float64Array, S: number): { draggers: Set<number>; guns: Set<number> } {
+  const draggers = new Set<number>();
+  const guns = new Set<number>();
+  const dg = draggerFlatOffsetOf(col);
+  const nd = draggerCountOf(col);
+  const pg = plasmaFlatOffsetOf(col);
+  const G = gunCountOf(col);
+  const K = plasmaSlotsOf(col);
+  for (let o = 0; o + S <= states.length; o += S) {
+    if (dg >= 0) for (let j = 0; j < nd; j++) if (states[o + dg + j] >= 2) draggers.add(j);
+    if (pg < 0) continue;
+    for (let g = 0; g < G; g++) if (states[o + pg + g] !== 0) guns.add(g);
+    for (let k = 0; k < K; k++) {
+      const code = states[o + pg + G + PLASMA_SLOT_FIELDS * k + PLASMA_SLOT_CODE];
+      if (code >= 1) guns.add(Math.floor((code - 1) / (PLASMA_LIFE + 1)));
+    }
+  }
+  return { draggers, guns };
+}
+
 export function draggerCountOf(col: Collision): number {
   return clockworkOf(col)?.draggers.length ?? 0;
 }
@@ -588,7 +617,7 @@ export class SimWorld implements WorldView, CoreWorld, EntityWorld {
   private readonly runIdx: number[] = [];
   private readonly plasmaMine: PlasmaState[] = [];
 
-  constructor(collision: Collision, options?: { respawnDelayTicks?: number; infiniteAmmo?: boolean; svHit?: boolean; allWeapons?: boolean; noWeakHook?: boolean; fng?: boolean | Partial<FngRules>; pickups?: boolean; immediateWish?: boolean; earlyDescending?: boolean }) {
+  constructor(collision: Collision, options?: { respawnDelayTicks?: number; infiniteAmmo?: boolean; svHit?: boolean; allWeapons?: boolean; noWeakHook?: boolean; fng?: boolean | Partial<FngRules>; pickups?: boolean; immediateWish?: boolean; earlyDescending?: boolean; liveClock?: boolean }) {
     this.collision = collision;
     const fng = options?.fng;
     this.fng = fng === undefined || fng === false ? null : Object.freeze({ ...FNG2_RULES, ...(fng === true ? {} : fng) });
@@ -608,7 +637,8 @@ export class SimWorld implements WorldView, CoreWorld, EntityWorld {
     this.flatExtra = flatStrideOf(collision) - FLAT_STRIDE;
     this.ninjaFlatOff = ninjaFlatOffsetOf(collision);
     const clock = clockworkOf(collision);
-    this.clockFull = clockworkFull;
+
+    this.clockFull = clockworkFullFor(collision, options?.liveClock === true);
     this.clockLights = clock === null ? [] : this.clockFull ? clock.lights : clock.lights.filter((l) => l.steady);
     this.clockBullets = clock === null || !this.clockFull ? [] : clock.bullets;
     this.clockDraggers = clock === null || !this.clockFull ? [] : clock.draggers;
@@ -1373,6 +1403,38 @@ export class SimWorld implements WorldView, CoreWorld, EntityWorld {
       if (this.telegunOff >= 0) rec.telegun = ((st.ddnetFlags & CHARACTERFLAG_TELEGUN_GUN) !== 0 ? 1 : 0) | ((st.ddnetFlags & CHARACTERFLAG_TELEGUN_GRENADE) !== 0 ? 2 : 0) | ((st.ddnetFlags & CHARACTERFLAG_TELEGUN_LASER) !== 0 ? 4 : 0);
     }
     if (st.teleCheckpoint !== undefined) rec.teleCheckpoint = st.teleCheckpoint;
+
+    const df = st.dragFor;
+    if (df !== undefined && rec.dragBeam.length > 0) {
+      let beams = 0;
+      for (let j = 0; j < rec.dragBeam.length; j++) {
+        const since = df[j] ?? -1;
+        rec.dragBeam[j] = since < 0 ? -1 : Math.max(0, this.tick - since);
+        rec.dragTarget[j] = since < 0 ? 0 : 1;
+        if (since >= 0) {
+          beams++;
+
+          if (!c.solo) for (const other of this.byId) if (other !== rec && other.team === rec.team && !other.core.solo) other.dragTarget[j] = 0;
+        }
+      }
+      rec.dragBeams = beams;
+    }
+
+    const pf = st.plasmaFor;
+    if (pf !== undefined && this.plasmaFlatOff >= 0 && this.clockGuns.length > 0) {
+      const G = this.plasmaFlatGuns;
+      const K = this.plasmaFlatSlots;
+      const buf = new Float64Array(G + PLASMA_SLOT_FIELDS * K);
+      for (let g = 0; g < G; g++) buf[g] = pf.clocks[g] ?? 0;
+      const shots = pf.shots.filter((q) => q.gun >= 0 && q.gun < G && q.age >= 0 && q.age <= PLASMA_LIFE).sort((a, b) => a.age - b.age || a.gun - b.gun);
+      for (let k = 0; k < K && k < shots.length; k++) {
+        const q = shots[k];
+        buf[G + PLASMA_SLOT_FIELDS * k + PLASMA_SLOT_CODE] = 1 + q.age + (PLASMA_LIFE + 1) * q.gun;
+        buf[G + PLASMA_SLOT_FIELDS * k + PLASMA_SLOT_DIR_X] = q.dirX;
+        buf[G + PLASMA_SLOT_FIELDS * k + PLASMA_SLOT_DIR_Y] = q.dirY;
+      }
+      this.loadPlasmaFlat(rec, buf, 0);
+    }
     c.direction = st.direction;
     c.angle = st.angle;
     c.activeWeapon = st.activeWeapon;

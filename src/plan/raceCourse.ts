@@ -1,7 +1,7 @@
 import type { Collision } from "../core/collision.ts";
-import { freezeTicksOf } from "../core/collision.ts";
+import { freezeTicksOf, pickupsOf } from "../core/collision.ts";
 import { WEAPON_GUN, emptyInput } from "../core/types.ts";
-import { CANTMOVE_DOWN, CANTMOVE_LEFT, CANTMOVE_RIGHT, CANTMOVE_UP, PHYSICAL_SIZE, SERVER_TICK_SPEED, TILE_SPEED_BOOST, TILE_SPEED_BOOST_OLD, TILE_SWITCHCLOSE, TILE_SWITCHOPEN, TILE_SWITCHTIMEDCLOSE, TILE_SWITCHTIMEDOPEN, TILE_TELECHECK, TILE_TELECHECKIN, TILE_TELECHECKINEVIL, TILE_JETPACK_DISABLE, TILE_JETPACK_ENABLE, TILE_REFILL_JUMPS, TILE_TELEIN, TILE_TELEINEVIL, TILE_TELEOUT, TILE_WALLJUMP, TUNING } from "../core/tuning.ts";
+import { CANTMOVE_DOWN, CANTMOVE_LEFT, CANTMOVE_RIGHT, CANTMOVE_UP, PHYSICAL_SIZE, SERVER_TICK_SPEED, TILE_SPEED_BOOST, TILE_SPEED_BOOST_OLD, TILE_SWITCHCLOSE, TILE_SWITCHOPEN, TILE_SWITCHTIMEDCLOSE, TILE_SWITCHTIMEDOPEN, TILE_TELECHECK, TILE_TELECHECKIN, TILE_TELECHECKINEVIL, TILE_TELECHECKOUT, TILE_ENTITY_POWERUP_NINJA, TILE_JETPACK_DISABLE, TILE_JETPACK_ENABLE, TILE_REFILL_JUMPS, TILE_TELEIN, TILE_TELEINEVIL, TILE_TELEOUT, TILE_WALLJUMP, TUNING } from "../core/tuning.ts";
 import {
   restCheckpoint,
   BAND_RADIUS,
@@ -75,12 +75,16 @@ export const RACE_FALLS_LIFT_TILES = 48;
 
 export const RACE_DEEP_COST = 1000;
 
-export type CourseFlags = { stoppers: boolean; speedups: boolean; deepLast: boolean; struckLast: boolean; timeCps: boolean; doors: boolean; avoid?: readonly (readonly [number, number, number, number])[]; noClimb?: readonly (readonly [number, number, number, number])[]; timedV?: number; looseFalls?: boolean; lift?: boolean; finishTele: boolean; finishTeleLast?: boolean };
+export const RACE_NINJA_STOP_COST = 400;
+
+export type CourseFlags = { stoppers: boolean; speedups: boolean; deepLast: boolean; struckLast: boolean; timeCps: boolean; doors: boolean; avoid?: readonly (readonly [number, number, number, number])[]; noClimb?: readonly (readonly [number, number, number, number])[]; timedV?: number; looseFalls?: boolean; lift?: boolean; finishTele: boolean; finishTeleLast?: boolean; wide?: boolean; firstExit?: boolean; wideLast?: boolean; firstExitLast?: boolean; touch?: readonly (readonly number[])[] };
 
 export const RACE_CPS_ON_WAY = 0.5;
+
+export const RACE_TOUCH_FIRST = 1000;
 export const RACE_COURSE_FLAGS: CourseFlags = { stoppers: true, speedups: true, deepLast: true, struckLast: false, timeCps: false, doors: false, finishTele: false };
 
-export type StepTables = { stopOnto: Uint8Array; stopHere: Uint8Array; anyStop: boolean; speedX: Float32Array; speedY: Float32Array; anySpeed: boolean; timeCps?: boolean; doors?: boolean; legsOnly?: boolean; avoid?: readonly number[]; noClimb?: Uint8Array; timedV?: number; looseFalls?: boolean; lift?: LiftTable; liftLax?: boolean; shape?: string; finishTele?: true };
+export type StepTables = { stopOnto: Uint8Array; stopHere: Uint8Array; anyStop: boolean; speedX: Float32Array; speedY: Float32Array; anySpeed: boolean; timeCps?: boolean; doors?: boolean; legsOnly?: boolean; avoid?: readonly number[]; noClimb?: Uint8Array; timedV?: number; looseFalls?: boolean; lift?: LiftTable; liftLax?: boolean; shape?: string; finishTele?: true; wide?: true; firstExit?: true; ninjaStops?: true; touch?: readonly (readonly number[])[] };
 
 export function stepTablesOf(col: Collision, flags: CourseFlags): StepTables {
   const n = col.width * col.height;
@@ -109,7 +113,15 @@ export function stepTablesOf(col: Collision, flags: CourseFlags): StepTables {
   if (flags.timedV !== undefined) t.timedV = flags.timedV;
   if (flags.looseFalls === true) t.looseFalls = true;
 
-  const shape = [...(t.avoid !== undefined ? [`avoid ${JSON.stringify(flags.avoid)}`] : []), ...(t.noClimb !== undefined ? [`noclimb ${JSON.stringify(flags.noClimb)}`] : []), ...(t.looseFalls === true ? ["falls"] : [])];
+  if (flags.wide === true) {
+    t.wide = true;
+    if (flags.firstExit === true) t.firstExit = true;
+    if (pickupsOf(col).list.some((p) => p.tile === TILE_ENTITY_POWERUP_NINJA)) t.ninjaStops = true;
+  }
+
+  const touch = (flags.touch ?? []).map((set) => set.filter((i) => Number.isInteger(i) && i >= 0 && i < n)).filter((set) => set.length > 0);
+  if (touch.length > 0) t.touch = touch;
+  const shape = [...(t.avoid !== undefined ? [`avoid ${JSON.stringify(flags.avoid)}`] : []), ...(t.noClimb !== undefined ? [`noclimb ${JSON.stringify(flags.noClimb)}`] : []), ...(t.looseFalls === true ? ["falls"] : []), ...(t.wide === true ? [t.firstExit === true ? "wide first" : "wide"] : []), ...(t.touch !== undefined ? [`touch ${JSON.stringify(t.touch)}`] : [])];
   if (shape.length > 0) t.shape = shape.join("|");
   if (flags.stoppers) {
     for (let i = 0; i < n; i++) {
@@ -687,7 +699,39 @@ export const BOT_RACE_COURSE_MODE: "strict" | "fallback" = "fallback";
 
 export const BOT_RACE_COURSE_FLAGS: Readonly<Partial<CourseFlags>> = { finishTeleLast: true };
 
+export function randomExitsOn(col: Collision, course: Course): string {
+  const only = new Set(course.firstExitOuts ?? []);
+  const said = new Map<number, number>();
+  let checkIns = 0;
+  for (let k = 1; k < course.path.length; k++) {
+    const b = course.path[k];
+    if (!only.has(b)) continue;
+    const a = course.path[k - 1];
+    const t = col.teleTypeAtIndex(a);
+    const n = col.teleNumberAtIndex(a);
+    if ((t === TILE_TELECHECKIN || t === TILE_TELECHECKINEVIL) && col.teleTypeAtIndex(b) === TILE_TELECHECKOUT) checkIns++;
+    else if ((t === TILE_TELEIN || t === TILE_TELEINEVIL) && col.teleTypeAtIndex(b) === TILE_TELEOUT && col.teleNumberAtIndex(b) === n) said.set(n, col.teleOutsFor(n).length);
+  }
+  const parts = [...said].sort((x, y) => x[0] - y[0]).map(([n, c]) => `teleporter ${n}: ${c} exits`);
+  if (checkIns > 0) parts.push(`${checkIns} check-in${checkIns > 1 ? "s" : ""} to a checkpoint with several exits`);
+  return parts.join(", ");
+}
+
 export function raceCourseOf(col: Collision, mode: "strict" | "fallback" = "strict", opts: { rounds?: number; cpMaxCells?: number; liftMaxCells?: number; flags?: Partial<CourseFlags> } = {}): RaceCourse | Why {
+
+  if ((opts.flags?.wideLast === true || opts.flags?.firstExitLast === true) && opts.flags.wide !== true) {
+    const { wideLast, firstExitLast, ...rest } = opts.flags;
+    const first = raceCourseOf(col, mode, { ...opts, flags: rest });
+    if (!("why" in first)) return first;
+    for (const firstExit of [...(wideLast === true ? [false] : []), ...(firstExitLast === true ? [true] : [])]) {
+      const wide = raceCourseOf(col, mode, { ...opts, flags: { ...rest, wide: true, firstExit } });
+      if ("why" in wide) continue;
+      const random = firstExit ? randomExitsOn(col, wide.course) : "";
+      wide.course.liftNote = `no course by the default rules (${first.why}): the course with the wide rules${firstExit ? ` and the first exit${random !== "" ? ` (${random}: the server picks the exit at random)` : ""}` : ""}${wide.course.liftNote !== undefined ? `; ${wide.course.liftNote}` : ""}`;
+      return wide;
+    }
+    return first;
+  }
 
   if (opts.flags?.finishTeleLast === true && opts.flags.finishTele !== true) {
     const { finishTeleLast: _, ...rest } = opts.flags;
@@ -709,7 +753,7 @@ export function raceCourseOf(col: Collision, mode: "strict" | "fallback" = "stri
   if (!("why" in made)) return made;
   if (opts.flags?.lift === true) {
 
-    if (opts.flags.doors === true || opts.flags.timeCps === true) {
+    if (opts.flags.doors === true || opts.flags.timeCps === true || (opts.flags.touch ?? []).length > 0) {
       const lax = raceCourseOver(col, mode, { ...opts, lax: true });
       if (!("why" in lax)) return lax;
     }
@@ -742,6 +786,8 @@ function raceCourseOver(col: Collision, mode: "strict" | "fallback", opts: { rou
     ...(opts.flags?.timedV !== undefined ? { timedV: opts.flags.timedV } : {}),
     ...(opts.flags?.looseFalls === true ? { looseFalls: true } : {}),
     ...(opts.flags?.lift === true ? { lift: true } : {}),
+    ...(opts.flags?.touch !== undefined && opts.flags.touch.length > 0 ? { touch: opts.flags.touch } : {}),
+    ...(opts.flags?.wide === true ? { wide: true, ...(opts.flags.firstExit === true ? { firstExit: true } : {}) } : {}),
   };
 
   const lastResorts: (() => Built | Why)[] = [];
@@ -787,7 +833,7 @@ function raceCourseOver(col: Collision, mode: "strict" | "fallback", opts: { rou
     return "why" in priced ? combined : priced;
   };
 
-  if (mode === "fallback" && (flags.timeCps || flags.doors)) {
+  if (mode === "fallback" && (flags.timeCps || flags.doors || tables.touch !== undefined)) {
     const legs = make(false, false, undefined, true);
     if (!("why" in legs)) return legs;
   }
@@ -1000,8 +1046,28 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
 
   const strict = raceKinds(col);
 
+  const deadIn = new Uint8Array(tables.wide === true ? strict.length : 0);
+  if (tables.wide === true && col.teleType !== undefined && col.teleNumber !== undefined) {
+    for (let i = 0; i < strict.length; i++) {
+      const tt = col.teleType[i];
+      if ((tt !== TILE_TELEIN && tt !== TILE_TELEINEVIL) || col.teleNumber[i] === 0 || col.teleOutsFor(col.teleNumber[i]).length > 0) continue;
+      const c = centreOf(col, i);
+      if (col.isSolid(c.x, c.y) || col.isDeath(c.x, c.y) || col.isAnyFreeze(c.x, c.y)) continue;
+      strict[i] = CELL_FREE;
+      deadIn[i] = 1;
+    }
+  }
+
   if (tables.avoid !== undefined) for (const i of tables.avoid) strict[i] = CELL_BLOCKED;
-  const exits = teleExits(col, strict);
+
+  const firstExit = tables.firstExit === true;
+  const exits = teleExits(col, strict, undefined, false, firstExit);
+
+  const firstOuts: Set<number> | null = firstExit ? new Set() : null;
+  if (firstOuts !== null) {
+    const sure = teleExits(col, strict);
+    for (let i = 0; i < strict.length; i++) if (exits[i] >= 0 && sure[i] < 0) firstOuts.add(exits[i]);
+  }
 
   const finTeleIn = tables.finishTele === true ? new Uint8Array(strict.length) : null;
   if (finTeleIn !== null) finishTeleExits(col, strict, exits, finTeleIn);
@@ -1014,9 +1080,16 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
 
   if (combined && looseTele) {
     const mask = new Uint8Array(strict.length);
-    for (let i = 0; i < strict.length; i++) if ((!bans.loose.has(i) || priced) && isDeadFreeze(col, strict, i)) mask[i] = 1;
-    const wider = teleExits(col, entrances, mask);
+
+    for (let i = 0; i < strict.length; i++) if (((!bans.loose.has(i) || priced) && isDeadFreeze(col, strict, i)) || (tables.wide === true && strict[i] === CELL_THAW)) mask[i] = 1;
+    const wider = teleExits(col, entrances, mask, false, firstExit);
+
+    const widerSure = firstOuts !== null ? teleExits(col, entrances, mask) : null;
     for (let i = 0; i < strict.length; i++) {
+      if (firstOuts !== null && widerSure !== null && wider[i] >= 0) {
+        if (widerSure[i] >= 0) firstOuts.delete(wider[i]);
+        else firstOuts.add(wider[i]);
+      }
       if (exits[i] >= 0 || wider[i] < 0) continue;
       exits[i] = wider[i];
 
@@ -1089,7 +1162,7 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
   let sources = allSpawns.filter((i) => kinds[i] !== CELL_BLOCKED);
 
   const avoided = tables.avoid === undefined ? null : new Set(tables.avoid);
-  const walledTele = (i: number): boolean => col.teleNumber !== undefined && col.teleNumber[i] !== 0 && (col.teleTypeAtIndex(i) === TILE_TELEINEVIL || isCheckIn(i));
+  const walledTele = (i: number): boolean => col.teleNumber !== undefined && col.teleNumber[i] !== 0 && (col.teleTypeAtIndex(i) === TILE_TELEINEVIL || isCheckIn(i)) && !(deadIn.length > 0 && deadIn[i] === 1);
   const onTele = (i: number): boolean => kinds[i] === CELL_BLOCKED && (avoided === null || !avoided.has(i)) && (exits[i] >= 0 || (checkpoints && isCheckIn(i)));
   const standStarts = allStarts.filter((i) => kinds[i] !== CELL_BLOCKED);
   const teleStart = allStarts.length > 0 && allStarts.every(walledTele);
@@ -1130,7 +1203,9 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
     }
   }
   const noClimb = tables.noClimb;
-  const forbidden = (i: number, j: number, ox: number, oy: number): boolean => stepForbidden(tables, W, i, j, ox, oy) || (oy < 0 && ((looseFalls && loose[i] === 1 && pushed[i] !== 1) || (noClimb !== undefined && noClimb[i] === 1)));
+
+  const ninjaStops = tables.ninjaStops === true;
+  const forbidden = (i: number, j: number, ox: number, oy: number): boolean => (!ninjaStops && stepForbidden(tables, W, i, j, ox, oy)) || (oy < 0 && ((looseFalls && loose[i] === 1 && pushed[i] !== 1) || (noClimb !== undefined && noClimb[i] === 1)));
 
   const lift = tables.lift;
   const AIR = lift === undefined ? 0 : RACE_LIFT_AIR_ROWS;
@@ -1155,6 +1230,7 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
   const stepCost = (i: number, j: number, len: number, ox = 0, oy = 0): number => {
     let base = len * (1 + CLEAR_WEIGHT * (CLEAR_MAX - clear[j]) + (support[j] === 0 ? BARE_WEIGHT : 0));
     if (anySpeed && len > 0 && (speedX[j] !== 0 || speedY[j] !== 0) && (ox * speedX[j] + oy * speedY[j]) / len < RACE_SPEEDUP_AGAINST) base += RACE_SPEEDUP_COST;
+    if (ninjaStops && len > 0 && stepForbidden(tables, W, i, j, ox, oy)) base += RACE_NINJA_STOP_COST;
     if (loose[j] === 1) return base + entryCost + RACE_FREEZE_TILE_COST + (struckTile[j] === 1 ? RACE_STRUCK_COST : 0) + (deepTile[j] === 1 ? RACE_DEEP_COST : 0);
     if (strict[j] === CELL_THAW) return base + RACE_FREEZE_TILE_COST + (strict[i] === CELL_THAW ? 0 : entryCost);
     return base;
@@ -1173,11 +1249,23 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
   };
 
   const cells = (cp: CheckpointGraph | null, directed: boolean): number => W * H * (cp === null ? 1 : cp.states) * (directed ? THAW_STATES : 1) * 2 * A;
-  const layer: CheckpointGraph | null = checkpoints ? checkpointGraph(col, strict, loose) : null;
+
+  const layer: CheckpointGraph | null = checkpoints ? checkpointGraph(col, strict, loose, tables.wide === true ? { frozenIn: true, softSet: true, thawOut: true, firstExit } : undefined) : null;
+
+  if (firstOuts !== null && layer !== null) {
+    const sure = checkpointGraph(col, strict, loose, { frozenIn: true, softSet: true, thawOut: true });
+    for (let s = 1; s < layer.exitOf.length; s++) if (sure === null || !sure.exitOf.includes(layer.exitOf[s])) firstOuts.add(layer.exitOf[s]);
+  }
+
+  const inPrice = (i: number): number => {
+    if (tables.wide !== true) return 0;
+    const c = centreOf(col, i);
+    return col.isAnyFreeze(c.x, c.y) ? entryCost + RACE_FREEZE_TILE_COST : 0;
+  };
   if (checkpoints && layer === null) return { why: "no checkpoint teleporter a course can use" };
   if (layer !== null && cells(layer, false) > cap) return { why: `${RACE_CP_CAP_WHY} of ${cap} states (${W * H} tiles x ${layer.states} checkpoint states x 2 for the start bit = ${cells(layer, false)}; ${layer.checkIns.length} check-in tiles)` };
 
-  const useLegs = !checkpoints && (tables.timeCps === true || tables.doors === true);
+  const useLegs = !checkpoints && (tables.timeCps === true || tables.doors === true || tables.touch !== undefined);
   let doorWall: Uint8Array | null = null;
   const doorOf = new Int16Array(useLegs && tables.doors === true && col.hasDoors ? W * H : 0).fill(-1);
   const doorCells = new Map<number, number[]>();
@@ -1304,7 +1392,7 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
 
       if (cp !== null && cp.checkIn[i] === 1) {
 
-        if (cp.exitOf[c] >= 0) next(cp.exitOf[c], 1 + stepCost(i, cp.exitOf[c], 0), A === 1 ? 0 : airLand(cp.exitOf[c], a));
+        if (cp.exitOf[c] >= 0) next(cp.exitOf[c], 1 + stepCost(i, cp.exitOf[c], 0) + inPrice(i), A === 1 ? 0 : airLand(cp.exitOf[c], a));
         continue;
       }
 
@@ -1410,6 +1498,15 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
       cpNums.push(t);
     }
   }
+
+  if (useLegs) {
+    (tables.touch ?? []).forEach((set, k) => {
+      const walked = set.filter((i) => kinds[i] !== CELL_BLOCKED && kinds[i] !== CELL_TELE);
+      if (walked.length === 0) return;
+      cpSets.push(walked);
+      cpNums.push(RACE_TOUCH_FIRST + k);
+    });
+  }
   let vias: Via[] = [];
   let legOpen: (number[] | null)[] = [];
 
@@ -1426,7 +1523,7 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
   const cpsFor = (sources: readonly number[]): number[] => {
     cpsUnreached = [];
     if (cpSets.length === 0) return [];
-    const all = cpSets.map((_, k) => k);
+    let all = cpSets.map((_, k) => k);
     setDoors(null);
     legSearches++;
     const r = forward(sources, false, null);
@@ -1434,7 +1531,12 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
       const present = new Set(cpNums);
       const touched = new Set<number>();
       for (const i of pathOf(r.end, r.prev, r.S, r.C)) for (const t of [col.tiles[i], front(col, i)]) if (present.has(t)) touched.add(t);
-      if (touched.size >= RACE_CPS_ON_WAY * cpSets.length) return [];
+
+      const own = cpNums.filter((t) => t < RACE_TOUCH_FIRST).length;
+      if (touched.size >= RACE_CPS_ON_WAY * own) {
+        all = all.filter((k) => cpNums[k] >= RACE_TOUCH_FIRST);
+        if (all.length === 0) return [];
+      }
     }
     setDoors(null, true);
     legSearches++;
@@ -1824,7 +1926,8 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
 
   const inPush = pushIndices(path.length, taken);
   const free = new Uint8Array(path.length);
-  for (let k = 0; k < path.length; k++) free[k] = kinds[path[k]] === CELL_FREE && (inPush === null || inPush[k] === 0) ? 1 : 0;
+
+  for (let k = 0; k < path.length; k++) free[k] = kinds[path[k]] === CELL_FREE && (inPush === null || inPush[k] === 0) && (deadIn.length === 0 || deadIn[path[k]] !== 1) ? 1 : 0;
 
   for (const k of teles) {
     const entrance = centreOf(col, path[k - 1]);
@@ -1840,10 +1943,13 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
   const teleLineCut = teleStart && startLine > 0 && kinds[path[startLine]] === CELL_BLOCKED && teles.includes(startLine + 1) && startLine + 1 < path.length - 1 ? startLine + 1 : -1;
 
   const checks: number[] = [];
+
+  const softCheckIns: number[] = [];
   if (cpUsed !== null) {
     for (const k of teles) {
       if (k < 2 || cpUsed.checkIn[path[k - 1]] !== 1) continue;
       const c = pathStates[k - 1];
+      let forced = false;
       for (let q = k - 2; q > 0; q--) {
         const t = cpUsed.touch[path[q]];
         if (t < 0) continue;
@@ -1851,9 +1957,11 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
 
         if (free[q] === 1) {
           if (!checks.includes(q)) checks.push(q);
+          forced = true;
           break;
         }
       }
+      if (!forced && tables.wide === true) softCheckIns.push(k);
     }
     checks.sort((a, b) => a - b);
   }
@@ -1970,7 +2078,7 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
         relax(i, 1 + exitPrice(i, j));
       }
 
-      if (cpUsed !== null && c2 > 0 && cpUsed.exitOf[c2] === j) for (const i of cpUsed.checkIns) relax(i, 1 + stepCost(i, j, 0));
+      if (cpUsed !== null && c2 > 0 && cpUsed.exitOf[c2] === j) for (const i of cpUsed.checkIns) relax(i, 1 + stepCost(i, j, 0) + inPrice(i));
       if (t2 === 0) {
         for (const { from, jp } of jumpIns.get(j) ?? []) {
           if (doorWall !== null && jumpThroughDoor(jp)) continue;
@@ -2135,13 +2243,17 @@ function courseOver(col: Collision, combined: boolean, bans: Bans, priced: boole
     ...(checks.length > 0 ? { checks } : {}),
     ...(vias.length > 0 ? { vias } : {}),
 
-    ...(legsOn && path.length > 0 ? { legs: `${tables.doors === true ? "d" : ""}${tables.timeCps === true ? "c" : ""}` } : {}),
+    ...(legsOn && path.length > 0 ? { legs: `${tables.doors === true ? "d" : ""}${tables.timeCps === true ? "c" : ""}${tables.touch !== undefined ? "t" : ""}` } : {}),
     ...(legsNote !== null ? { legsNote } : {}),
 
     ...(lift !== undefined ? { lift: true as const } : {}),
     ...(inPush !== null ? { flights: [...inPush.keys()].filter((k) => inPush[k] === 1) } : {}),
 
     ...(tables.shape !== undefined ? { shape: tables.shape } : {}),
+
+    ...(tables.touch !== undefined ? { touch: tables.touch.map((set) => [...set]) } : {}),
+    ...(firstOuts !== null && firstOuts.size > 0 ? { firstExitOuts: [...firstOuts].sort((a, b) => a - b) } : {}),
+    ...(softCheckIns.length > 0 ? { softCheckIns } : {}),
     ...(lift !== undefined && legsOn && legLax.some((x) => x) ? { liftNote: `the lift rule gave way on ${legLax.filter((x) => x).length} of ${legLax.length} legs (searched without it, from path ${vias[legLax.indexOf(true) - 1]?.at ?? 0})` } : {}),
     ...(frozenLandings.length > 0 ? { landFrozen: frozenLandings } : {}),
     ...(checkAt !== undefined ? { checkAt, checkStates: layerStates, toFinishByCheck } : {}),
@@ -2268,7 +2380,10 @@ function legsNoteOnly(course: Course): string {
   if (n.gaveUp !== undefined) parts.push(`legs given up (${n.gaveUp}): the default course`);
   if (n.allOpen === true) parts.push("a leg searched with every door open (the fallback)");
   if (n.doorsForced.length > 0) parts.push(`doors crossed shut (the finish with every door open): ${n.doorsForced.join(",")}`);
-  if (n.cpsLeftOut.length > 0) parts.push(`time checkpoints left out: ${n.cpsLeftOut.join(",")}`);
+  const cpsOut = n.cpsLeftOut.filter((t) => t < RACE_TOUCH_FIRST);
+  const touchOut = n.cpsLeftOut.filter((t) => t >= RACE_TOUCH_FIRST);
+  if (cpsOut.length > 0) parts.push(`time checkpoints left out: ${cpsOut.join(",")}`);
+  if (touchOut.length > 0) parts.push(`touched tiles left out (no way to them in their turn): set ${touchOut.map((t) => t - RACE_TOUCH_FIRST).join(",")}`);
   if (n.timed.length > 0) parts.push(`timed buttons: ${n.timed.map((t) => `door ${t.door} ${t.delay} ticks at path ${t.at}${t.passTo !== undefined ? ` (a pass through the door to ${t.passTo})` : ""}`).join("; ")}`);
   if (n.hold.length > 0) parts.push(`hold buttons (no opener for one tee): doors ${n.hold.join(",")}`);
   if (n.timedTooFar.length > 0) parts.push(`timed buttons too far from their doors: ${n.timedTooFar.join(",")}`);

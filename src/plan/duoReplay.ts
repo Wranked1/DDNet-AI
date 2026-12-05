@@ -133,7 +133,7 @@ function hammerHitInput(dir: number, jump: number, ang: number, t: number, aimX:
 
 export function duoWorld(col: Collision, earlyDescending = false): SimWorld {
 
-  const w = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true, immediateWish: true, earlyDescending });
+  const w = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true, immediateWish: true, earlyDescending, liveClock: true });
   w.addTee(0, { x: 0, y: 0 });
   w.addTee(1, { x: 0, y: -4000 });
   return w;

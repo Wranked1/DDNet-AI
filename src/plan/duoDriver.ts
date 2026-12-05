@@ -2,11 +2,13 @@ import { float32 } from "../core/float.ts";
 import type { Collision } from "../core/collision.ts";
 import type { PlayerInput, TeeState } from "../core/types.ts";
 import { emptyInput, simFlagsOf } from "../core/types.ts";
-import { FLAT_ALIVE, FLAT_FREEZE_LEFT, FLAT_POS_X, FLAT_POS_Y, FLAT_VEL_X, FLAT_VEL_Y, SimWorld } from "../core/world.ts";
+import { FLAT_ALIVE, FLAT_FREEZE_LEFT, FLAT_POS_X, FLAT_POS_Y, FLAT_TICK, FLAT_VEL_X, FLAT_VEL_Y, SimWorld, clockFlatSpansOf, clockUsedOf } from "../core/world.ts";
+import { clockDependent, clockworkOf, setClockBase } from "../core/clockwork.ts";
+import { LIVE_CLOCK_MAX_WAIT, clockAlike, nextAlike, noAlikeWhy, quietVerdict, quietWindows, runBase } from "../core/liveClock.ts";
 import { KILL_COOLDOWN_TICKS } from "../bot/killFallback.ts";
 import { duoStitch } from "./goresMap.ts";
 import type { DuoSolution, DuoStitched } from "./goresMap.ts";
-import { duoDeathsOf, duoWorld, pressCounted } from "./duoReplay.ts";
+import { duoDeathsOf, duoWorld, loadJoint, pressCounted } from "./duoReplay.ts";
 import { duoSpawns, jointRestStart, pointSegmentDist, serverSpawnPick, spawnGiven, spawnPointsOf, spawnWalkDir, unreachableStart, walkOffRest } from "./duoStart.ts";
 import type { SpawnPoint } from "./duoStart.ts";
 import { duoTeeByIds, fireOrderMatters } from "./duoRoles.ts";
@@ -41,9 +43,11 @@ export type DuoDriverOpts = {
   giveUpWait: number;
 
   maxAborts: number;
+
+  liveClock?: boolean;
 };
 
-export const DUO_DRIVER_DEFAULTS: Omit<DuoDriverOpts, "restartTicks"> = {
+export const DUO_DRIVER_DEFAULTS: Omit<DuoDriverOpts, "restartTicks" | "liveClock"> = {
   tolPx: REJOIN_PX,
   tolSpeed: REJOIN_SPEED,
   killCooldownTicks: KILL_COOLDOWN_TICKS,
@@ -293,6 +297,89 @@ export class DuoDriver {
       const why = unreachableStart(col, st.states.subarray(0, 2 * this.S), st.flags[0]);
       if (why !== null) throw new Error(`the duo route's start is one no server makes: ${why}; solve the route again from a start the server makes`);
     }
+    this.locked = this.o.liveClock === true && clockDependent(col);
+    if (this.locked) {
+      const why = this.quietStart();
+      if (why !== null) throw new Error(`the duo route does not play on the server's clock: ${why}`);
+
+      const used = clockUsedOf(col, this.states, this.S);
+      this.tapeDraggers = used.draggers;
+      this.tapeGuns = used.guns;
+    }
+  }
+
+  private readonly locked: boolean;
+
+  private clockMovedSaid = false;
+  private clockWaitSaid = false;
+
+  private clockStuckWhy: string | null = null;
+
+  private tapeDraggers: ReadonlySet<number> = new Set();
+  private tapeGuns: ReadonlySet<number> = new Set();
+  private foreign: string | null = null;
+  get clockOrigin(): number {
+    return (this.sol.clockBase ?? 0) + this.states[FLAT_TICK];
+  }
+  get clockLocked(): boolean {
+    return this.locked;
+  }
+  get clockStuck(): string | null {
+    return this.clockStuckWhy;
+  }
+
+  get meetsTeamPick(): boolean {
+    return this.tapeDraggers.size > 0 || this.tapeGuns.size > 0;
+  }
+
+  foreignBeams(draggers: readonly number[], guns: readonly number[] = []): void {
+    if (!this.locked || this.phase !== "go" || this.foreign !== null) return;
+    const j = draggers.find((d) => this.tapeDraggers.has(d));
+    if (j !== undefined) this.foreign = `dragger ${j}, one the tapes are pulled by, has its beam on a tee of neither bot`;
+    const g = guns.find((d) => this.tapeGuns.has(d));
+    if (j === undefined && g !== undefined) this.foreign = `turret ${g}, one the tapes meet, fired at a tee of neither bot in the team`;
+  }
+
+  private quietStart(): string | null {
+    if (clockworkOf(this.col) === null) return null;
+
+    const key = new Float64Array(2 * this.S + 1);
+    key.set(this.states.subarray(0, 2 * this.S));
+    key[2 * this.S] = this.stitched.flags[0];
+    return quietVerdict(this.col, this.sol.clockBase ?? 0, key, () => this.quietRoll());
+  }
+
+  private quietRoll(): string | null {
+    const clock = clockworkOf(this.col);
+    if (clock === null) return null;
+    const keep = clock.base;
+    const S = this.S;
+    const spans = clockFlatSpansOf(this.col);
+    const w = duoWorld(this.col);
+    const buf = new Float64Array(S);
+    const st = this.states;
+    try {
+      for (const win of quietWindows(this.col, this.sol.clockBase ?? 0)) {
+        setClockBase(this.col, win.base);
+        w.clockBase = null;
+        loadJoint(w, st, 0, this.stitched.flags[0]);
+        for (let k = 0; k < win.ticks; k++) {
+          w.setInput(0, this.idle);
+          w.setInput(1, this.idle);
+          w.step();
+          for (const tee of [0, 1]) {
+            w.saveFlat(tee, buf, 0, S);
+            const o = tee * S;
+
+            if (buf[FLAT_ALIVE] !== st[o + FLAT_ALIVE] || buf[FLAT_POS_X] !== st[o + FLAT_POS_X] || buf[FLAT_POS_Y] !== st[o + FLAT_POS_Y] || buf[FLAT_VEL_X] !== st[o + FLAT_VEL_X] || buf[FLAT_VEL_Y] !== st[o + FLAT_VEL_Y] || buf[FLAT_FREEZE_LEFT] > 0) return `the clockwork moves tee ${tee} lying on the joint start (base ${win.base}, tick ${k + 1})`;
+            for (const [a, b] of spans) for (let j = a; j < b; j++) if (buf[j] !== 0) return `a dragger or a plasma turret reaches tee ${tee} on the joint start (base ${win.base}, tick ${k + 1})`;
+          }
+        }
+      }
+    } finally {
+      setClockBase(this.col, keep);
+    }
+    return null;
   }
 
   private stageOf(): Stage | null {
@@ -403,6 +490,7 @@ export class DuoDriver {
   doing(self: TeeState | null): string {
     const at = self === null ? "" : ` at (${Math.trunc(self.pos.x / 32)},${Math.trunc(self.pos.y / 32)})`;
     if (this.gaveUpValue) return `duo${at}: giving up after ${this.startFailRun} lives that did not begin, standing`;
+    if (this.clockStuckWhy !== null) return `duo${at}: not played on this server's clock (${this.clockStuckWhy}), standing`;
     const side = `tee ${this.role}`;
     if (this.phase === "wait") return `duo ${side}${at}: at the spawn, waiting for ${this.role === 0 ? "tee 1's bot" : "tee 0's bot's start"}`;
     if (this.phase === "down") return `duo ${side}${at}: ${this.downWhy === "finished" ? "the route is played" : "a miss"}, starting again`;
@@ -568,6 +656,15 @@ export class DuoDriver {
   private waitingInner(self: TeeState, partner: TeeState | null, tick: number, lag: number, out: DuoStep, inbox: DuoMsg[], mateOnServer: boolean, ids: { own: number; mate: number } | undefined): void {
     for (const m of inbox) if (m.t === "duoReady" && this.role === 0 && m.key === this.key) this.mate = { at: tick, lag: m.lag, tile: m.spawnTile };
 
+    if (this.locked && this.clockStuckWhy === null) {
+      const from = tick + lag + START_SLACK_TICKS;
+      if (nextAlike(this.col, this.clockOrigin, from, 0) === null && nextAlike(this.col, this.clockOrigin, from, 1) === null) {
+        this.clockStuckWhy = `no server tick from ${from} on is alike the route's clock origin ${this.clockOrigin} (${noAlikeWhy(this.col)})`;
+        this.note(`the duo route is not played on this server's clock: ${this.clockStuckWhy}`);
+      }
+    }
+    if (this.clockStuckWhy !== null) return;
+
     if (!this.sameTeeSaid && inbox.some((m) => m.t === (this.role === 0 ? "duoStart" : "duoReady") && m.key === this.key)) {
       this.sameTeeSaid = true;
       this.note(`the other bot plays tee ${this.role} too (its ${this.role === 0 ? "start" : "ready"} word): nothing starts till one of the two plays the other tee`);
@@ -638,7 +735,24 @@ export class DuoDriver {
     const mate = this.mate;
     const p1 = this.startOf(1);
     if (mate === null || tick - mate.at > DUO_READY_STALE_TICKS || mate.tile !== tileIndexOf(this.col, p1.x, p1.y) || theirs !== "on") return;
-    const t0 = tick + 2 * (lag + mate.lag) + DUO_START_MARGIN_TICKS + (lag & 1);
+    let t0 = tick + 2 * (lag + mate.lag) + DUO_START_MARGIN_TICKS + (lag & 1);
+
+    if (this.locked) {
+      const t = nextAlike(this.col, this.clockOrigin, t0, t0 & 1) ?? nextAlike(this.col, this.clockOrigin, t0);
+      if (t === null) return;
+      if (t - tick > LIVE_CLOCK_MAX_WAIT) {
+        if (!this.clockWaitSaid) {
+          this.clockWaitSaid = true;
+          this.note(`the route plays from server tick ${t} on: the tapes are begun ${LIVE_CLOCK_MAX_WAIT} ticks before it, now ${tick}`);
+        }
+        return;
+      }
+      if (t !== t0 && !this.clockMovedSaid) {
+        this.clockMovedSaid = true;
+        this.note(`the tapes begin on tick ${t} (alike the route's clock origin ${this.clockOrigin}), not ${t0}`);
+      }
+      t0 = t;
+    }
     out.send.push({ t: "duoStart", key: this.key, startTick: t0 });
     this.begin(t0, tick, lag, out);
   }
@@ -860,9 +974,18 @@ export class DuoDriver {
       this.fail(tick, out, `the start tick ${t0} is too near (now ${tick}, lead ${lag})`);
       return;
     }
+
+    if (this.locked && !clockAlike(this.col, this.clockOrigin, t0)) {
+      this.fail(tick, out, `the start tick ${t0} is not alike the route's clock origin ${this.clockOrigin}`);
+      return;
+    }
+    if (this.locked) setClockBase(this.col, runBase(this.col, this.sol.clockBase ?? 0, this.states[FLAT_TICK], t0));
     this.phase = "go";
     this.t0 = t0;
     this.lagGo = lag;
+    this.clockMovedSaid = false;
+    this.clockWaitSaid = false;
+    this.foreign = null;
     this.playing = false;
     this.startFailRun = 0;
     this.stats.starts++;
@@ -882,6 +1005,13 @@ export class DuoDriver {
         this.down2(tick, "aborted", `the other bot aborted at ${m.tick}: ${m.why}`);
         return;
       }
+    }
+
+    if (this.foreign !== null) {
+      const why = this.foreign;
+      this.foreign = null;
+      this.fail(tick, out, why);
+      return;
     }
 
     if (lag !== this.lagGo) {
@@ -1123,6 +1253,8 @@ export class DuoDriver {
     sim.setHeldInput(me, ei > 0 ? this.plan[me][ei - 1] : this.idle);
     sim.setHeldInput(other, ei > 0 ? this.plan[other][ei - 1] : this.idle);
     this.switchSeed?.(sim);
+
+    if (this.locked) sim.clockAt(this.t0 + ei);
     for (let k = 0; k < lag; k++) {
       const u = ei + k;
       sim.setInput(me, u < this.n ? this.plan[me][u] : this.idle);

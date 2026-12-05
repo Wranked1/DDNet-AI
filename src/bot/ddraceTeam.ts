@@ -6,6 +6,8 @@ export type TeamOpts = {
 
   lock: boolean;
 
+  solo: boolean;
+
   maxTries: number;
   giveUpWait: number;
 
@@ -26,6 +28,7 @@ export type TeamOpts = {
 
 export const TEAM_DEFAULTS: TeamOpts = {
   lock: true,
+  solo: false,
   maxTries: 5,
   giveUpWait: 1500,
   joinWait: 100,
@@ -223,8 +226,12 @@ export class DdraceTeam {
   get needed(): boolean {
     if (this.learned === "off") return false;
     if (this.mode === 0 || this.mode === 3) return false;
-    if (this.mode === 2 || this.learned === "forced") return true;
+    if (this.mode === 2 || this.learned === "forced" || this.o.solo) return true;
     return this.duo;
+  }
+
+  get solo(): boolean {
+    return this.o.solo;
   }
 
   get state(): Phase {
@@ -253,7 +260,7 @@ export class DdraceTeam {
   }
 
   receive(m: DuoMsg): void {
-    if (m.t !== "duoTeam" && m.t !== "duoTeamIn") return;
+    if (this.o.solo || (m.t !== "duoTeam" && m.t !== "duoTeamIn")) return;
     if (m.key !== this.key) return;
 
     if (!this.needed && this.learned !== "off" && this.mode !== 0 && this.mode !== 3) {
@@ -341,7 +348,8 @@ export class DdraceTeam {
   }
 
   holdsKill(tick: number): boolean {
-    if (!this.needed || this.phase !== "up" || this.finishedAt < 0) return false;
+
+    if (this.o.solo || !this.needed || this.phase !== "up" || this.finishedAt < 0) return false;
     if (this.serverFinishAt >= this.finishedAt - 100) return false;
     return tick - this.finishedAt < (this.locked ? this.o.finishWait : this.o.finishWaitFree);
   }
@@ -623,7 +631,7 @@ export class DdraceTeam {
   private inJoin(i: TeamIn, out: TeamStep): void {
     const { tick } = i;
     out.hold = true;
-    if (this.role === 0 && i.mateId < 0) return;
+    if (this.role === 0 && i.mateId < 0 && !this.o.solo) return;
     if (this.team === 0) this.team = this.numberFor(0);
 
     if (!this.sent && this.othersIn(this.team, i)) {
@@ -707,6 +715,13 @@ export class DdraceTeam {
     this.since = i.tick;
     this.resends = 0;
     this.note(`in team ${this.team}`);
+    if (this.o.solo) {
+
+      this.phase = this.o.lock ? "lock" : "up";
+      if (this.phase === "up") this.nowUp(i, out);
+      else out.hold = true;
+      return;
+    }
     if (this.role === 0) {
       this.phase = "mate";
       out.send.push({ t: "duoTeam", key: this.key, team: this.team, ready: false });
@@ -788,7 +803,7 @@ export class DdraceTeam {
   }
 
   private resendWord(i: TeamIn, out: TeamStep, ready: boolean): void {
-    if (i.tick - this.lastWord < this.o.resendEvery || this.resends >= this.o.resendMax) return;
+    if (this.o.solo || i.tick - this.lastWord < this.o.resendEvery || this.resends >= this.o.resendMax) return;
     this.lastWord = i.tick;
     this.resends++;
     if (this.role === 0) out.send.push({ t: "duoTeam", key: this.key, team: this.team, ready });

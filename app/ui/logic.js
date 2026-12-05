@@ -110,7 +110,7 @@
   ];
   const SWITCH_KEYS = SWITCHES.map((s) => s.key);
 
-  const SETTING_SWITCH_KEYS = ["dummy", "lowCpu", "strong", "timing", "preinput", "humanlike", "edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "gores", "ddrace", "soloRace", "lan", "announce", "telemetry"];
+  const SETTING_SWITCH_KEYS = ["dummy", "lowCpu", "strong", "timing", "preinput", "humanlike", "edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "soloTour", "soloStart", "liveClock", "gores", "ddrace", "soloRace", "lan", "announce", "telemetry"];
 
   function liveLine(key, value, who) {
     const dummy = who === "dummy";
@@ -224,7 +224,7 @@
     name: "profile", clan: "profile", skin: "profile", dummyName: "profile", dummyClan: "profile", dummySkin: "profile",
     server: "server", password: "server", proxy: "server", dummyProxy: "server",
     autostart: "launch", autostartSeconds: "launch",
-    timing: "bot", edgeSkip: "bot", keepSide: "bot", hallRopeGate: "bot", lagParity: "bot", inputClock: "bot", gores: "bot", ddrace: "bot", soloRace: "bot", announce: "bot", lan: "bot", brain: "bot", showTestBrains: "bot", pathfind: "bot", preinput: "bot", humanlike: "bot", dummy: "bot", lowCpu: "bot", strong: "bot",
+    timing: "bot", edgeSkip: "bot", keepSide: "bot", hallRopeGate: "bot", lagParity: "bot", inputClock: "bot", soloTour: "bot", soloStart: "bot", liveClock: "bot", gores: "bot", ddrace: "bot", soloRace: "bot", announce: "bot", lan: "bot", brain: "bot", showTestBrains: "bot", pathfind: "bot", preinput: "bot", humanlike: "bot", dummy: "bot", lowCpu: "bot", strong: "bot",
     telemetry: "about", telemetryId: "about",
     theme: "window", lang: "window", onTop: "window", hotkey: "window", notifications: "window", closeToTray: "window", gpu: "window", openAtLogin: "window",
     restart: "bot", openInBrowser: "bot",

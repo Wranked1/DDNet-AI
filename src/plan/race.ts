@@ -228,7 +228,7 @@ const ROUTE_MAX_COST = 20_000;
 
 const NOT_STARTED = 1e6;
 
-export type RaceStep = { input: PlayerInput; kill: boolean };
+export type RaceStep = { input: PlayerInput; kill: boolean; lagPlus?: number };
 
 export type RacePhase = "start" | "finish" | "done";
 

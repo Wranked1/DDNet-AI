@@ -182,6 +182,7 @@ export class WasmMap {
     this.col = col;
     this.revision = col.revision;
     this.clock = clockworkOf(col);
+
     this.full = clockworkFull;
 
     const env = {

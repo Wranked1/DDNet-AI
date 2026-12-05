@@ -6,13 +6,13 @@ import type { CollisionSnapshot } from "../core/collision.ts";
 import { setFloat32 } from "../core/float.ts";
 import { courseOf } from "../plan/goresCourse.ts";
 import { BOT_RACE_COURSE_FLAGS, BOT_RACE_COURSE_MODE, raceCourseOf } from "../plan/raceCourse.ts";
-import type { CourseFlags, RaceCourse } from "../plan/raceCourse.ts";
+import type { RaceCourse } from "../plan/raceCourse.ts";
 import { soloRaceCourse } from "../plan/soloCourse.ts";
-import type { SourceKind } from "../plan/goresMap.ts";
+import type { CourseRecipe, SourceKind } from "../plan/goresMap.ts";
 
 export type RaceHint = { has: true; course: RaceCourse } | { has: false; why: string };
 
-export type HintInit = { kind: SourceKind; snapshot: CollisionSnapshot; solo?: true; flags?: Partial<CourseFlags> };
+export type HintInit = { kind: SourceKind; snapshot: CollisionSnapshot; solo?: true; flags?: CourseRecipe; whole?: true };
 
 const given = workerData as HintInit | CollisionSnapshot;
 const init: HintInit = "kind" in given && "snapshot" in given ? given : { kind: "gores", snapshot: given as CollisionSnapshot };
@@ -31,7 +31,7 @@ if (init.kind === "race") {
     setFloat32(true);
     const col = Collision.fromSnapshot(init.snapshot);
     if (init.solo === true) {
-      const s = soloRaceCourse(col, init.flags === undefined ? {} : { flags: init.flags });
+      const s = soloRaceCourse(col, init.flags === undefined ? {} : { flags: init.flags, whole: init.whole === true });
       answer = "why" in s ? { has: false, why: s.why } : { has: true, course: s.made };
     } else {
       const r = raceCourseOf(col, BOT_RACE_COURSE_MODE, { flags: BOT_RACE_COURSE_FLAGS });

@@ -2,6 +2,7 @@ import type { Collision } from "../core/collision.ts";
 import { CANTMOVE_DOWN, CANTMOVE_LEFT, CANTMOVE_RIGHT, CANTMOVE_UP, TILE_TELECHECK, TILE_TELECHECKIN, TILE_TELECHECKINEVIL, TILE_TELECHECKOUT, TILE_TELEIN, TILE_TELEINEVIL, TILE_TELEOUT } from "../core/tuning.ts";
 import { DEFAULT_SEARCH, unfreezeBelowOf } from "./pathfind.ts";
 import type { PathGoal, TileBox } from "./pathfind.ts";
+import type { CourseRecipe } from "./goresMap.ts";
 
 const TILE = 32;
 export const TILE_START = 33;
@@ -74,6 +75,14 @@ export type Course = {
   flights?: number[];
 
   shape?: string;
+
+  touch?: number[][];
+
+  recipe?: CourseRecipe;
+
+  firstExitOuts?: number[];
+
+  softCheckIns?: number[];
 
   legsNote?: { doorsForced: number[]; cpsLeftOut: number[]; timed: { door: number; delay: number; at: number; passTo?: number }[]; hold: number[]; timedTooFar: number[]; notEnforced: number[]; allOpen?: true; gaveUp?: string; passRefused?: number[] };
 
@@ -203,7 +212,7 @@ function lobbyLane(col: Collision, kinds: Uint8Array, l: readonly number[]): boo
   return true;
 }
 
-export function teleExits(col: Collision, kinds: Uint8Array, looseExits?: Uint8Array, looseEvil = false): Int32Array {
+export function teleExits(col: Collision, kinds: Uint8Array, looseExits?: Uint8Array, looseEvil = false, first = false): Int32Array {
   const n = col.width * col.height;
   const W = col.width;
   const exits = new Int32Array(n).fill(-1);
@@ -223,7 +232,7 @@ export function teleExits(col: Collision, kinds: Uint8Array, looseExits?: Uint8A
   for (const [number, l] of outs) {
     const x0 = l[0] % W;
     const y0 = (l[0] - x0) / W;
-    const together = l.every((i) => (kinds[i] === CELL_FREE || looseExits?.[i] === 1) && Math.max(Math.abs((i % W) - x0), Math.abs(Math.floor(i / W) - y0)) <= TELE_EXIT_SPREAD);
+    const together = l.every((i) => (kinds[i] === CELL_FREE || looseExits?.[i] === 1) && Math.max(Math.abs((i % W) - x0), Math.abs(Math.floor(i / W) - y0)) <= TELE_EXIT_SPREAD) || (first && (kinds[l[0]] === CELL_FREE || looseExits?.[l[0]] === 1));
     usable.set(number, together ? l[0] : -1);
     usableEvil.set(number, together || (looseEvil && lobbyLane(col, kinds, l)) ? l[0] : -1);
   }
@@ -248,7 +257,7 @@ export function stateAfter(cp: CheckpointGraph, c: number, j: number): number {
   return t < 0 ? c : cp.soft[j] === 1 ? (t === c ? c : 0) : t;
 }
 
-export function checkpointGraph(col: Collision, kinds: Uint8Array, looseExits?: Uint8Array): CheckpointGraph | null {
+export function checkpointGraph(col: Collision, kinds: Uint8Array, looseExits?: Uint8Array, wide: { frozenIn?: boolean; softSet?: boolean; thawOut?: boolean; firstExit?: boolean } = {}): CheckpointGraph | null {
   const types = col.teleType;
   const numbers = col.teleNumber;
   if (types === undefined || numbers === undefined) return null;
@@ -267,7 +276,7 @@ export function checkpointGraph(col: Collision, kinds: Uint8Array, looseExits?: 
       continue;
     }
     const c = centreOf(col, i);
-    if (col.isSolid(c.x, c.y) || col.isDeath(c.x, c.y) || col.isAnyFreeze(c.x, c.y)) continue;
+    if (col.isSolid(c.x, c.y) || col.isDeath(c.x, c.y) || (col.isAnyFreeze(c.x, c.y) && (wide.frozenIn !== true || col.isDeepFreeze(c.x, c.y)))) continue;
     checkIn[i] = 1;
     checkIns.push(i);
   }
@@ -278,7 +287,9 @@ export function checkpointGraph(col: Collision, kinds: Uint8Array, looseExits?: 
     if (l === undefined) return -1;
     const x0 = l[0] % W;
     const y0 = (l[0] - x0) / W;
-    return l.every((i) => (kinds[i] === CELL_FREE || looseExits?.[i] === 1) && Math.max(Math.abs((i % W) - x0), Math.abs(Math.floor(i / W) - y0)) <= TELE_EXIT_SPREAD) ? l[0] : -1;
+    const lands = (i: number): boolean => kinds[i] === CELL_FREE || looseExits?.[i] === 1 || (wide.thawOut === true && kinds[i] === CELL_THAW);
+    if (wide.firstExit === true && lands(l[0])) return l[0];
+    return l.every((i) => lands(i) && Math.max(Math.abs((i % W) - x0), Math.abs(Math.floor(i / W) - y0)) <= TELE_EXIT_SPREAD) ? l[0] : -1;
   };
 
   const effective = (k: number): number => {
@@ -301,7 +312,7 @@ export function checkpointGraph(col: Collision, kinds: Uint8Array, looseExits?: 
     const e = { i, k: usable(k) >= 0 ? k : 0 };
     if (kinds[i] === CELL_FREE) touched.push(e);
 
-    else if (kinds[i] === CELL_THAW || looseExits?.[i] === 1 || deadFreeze(i)) softPads.push(e);
+    else if (kinds[i] === CELL_THAW || looseExits?.[i] === 1 || deadFreeze(i)) (wide.softSet === true ? touched : softPads).push(e);
   }
   for (const k of [...new Set(touched.map((t) => t.k))].sort((a, b) => a - b)) {
     if (k === 0) continue;
@@ -1194,7 +1205,10 @@ export function sectionGoal(col: Collision, course: Course, sec: Section, kinds:
 
     const entranceType = col.teleTypeAtIndex(course.path[Math.max(0, sec.to - 1)]);
     const checkIn = entranceType === TILE_TELECHECKIN || entranceType === TILE_TELECHECKINEVIL;
-    return { zone: [{ x0: x, y0: (i - x) / W, x1: x, y1: (i - x) / W }], spots: [], stop: false, ...(course.landFrozen?.includes(sec.to) === true ? { enter: true } : { pass: true }), tele: true, ...(checkIn ? { checkIn: true } : {}) };
+
+    const at = centreOf(col, course.path[Math.max(0, sec.to - 1)]);
+    const frozenIn = checkIn && col.isAnyFreeze(at.x, at.y);
+    return { zone: [{ x0: x, y0: (i - x) / W, x1: x, y1: (i - x) / W }], spots: [], stop: false, ...(course.landFrozen?.includes(sec.to) === true ? { enter: true } : { pass: true }), tele: true, ...(checkIn ? { checkIn: true } : {}), ...(frozenIn ? { frozenIn: true } : {}) };
   }
   const field = Number.isFinite(course.toFinish[course.path[sec.to]]) ? courseField(course, sec.to, v) : undefined;
   let cells = [...new Set([...gateCells(col, course, sec.to, kinds), ...bandCells(col, course, sec.to, kinds)])].sort((a, b) => a - b);

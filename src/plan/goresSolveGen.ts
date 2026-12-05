@@ -37,7 +37,7 @@ const SWING_CELLS = 2_500_000;
 
 const SWING_SEARCH = { energy: true, eliteGain: 24, fineLedge: 4, loops: 0 } as const;
 
-export type SolveGenOpts = { search: Partial<PathSearchOpts>; lookahead: number; keep: number; fieldV?: number; freezeOk?: number; onRejected?: (why: string) => void; ropeSave?: boolean; loops?: number; launch?: number; swing?: number; swingOpts?: SwingSearchOpts };
+export type SolveGenOpts = { search: Partial<PathSearchOpts>; lookahead: number; keep: number; fieldV?: number; freezeOk?: number; onRejected?: (why: string) => void; ropeSave?: boolean; lookProof?: boolean; exitProof?: boolean; loops?: number; launch?: number; swing?: number; swingOpts?: SwingSearchOpts };
 
 export type SolveMany = { cands: Solved[]; sim: number; quick: boolean; exhausted?: boolean };
 
@@ -119,7 +119,7 @@ export function timedDoorLate(col: Collision, source: CourseSource, sec: Section
   return false;
 }
 
-export function acceptProgram(col: Collision, source: CourseSource, sec: Section, start: Float64Array, given: Route, o: Pick<SolveGenOpts, "freezeOk" | "onRejected" | "ropeSave" | "loops">, sims: { wait: SimWorld | null }, exitX: number, exitY: number): Route | null {
+export function acceptProgram(col: Collision, source: CourseSource, sec: Section, start: Float64Array, given: Route, o: Pick<SolveGenOpts, "freezeOk" | "onRejected" | "ropeSave" | "loops">, sims: { wait: SimWorld | null }, exitX: number, exitY: number, proven = false): Route | null {
   let program = given;
 
   const vias = source.course.vias;
@@ -160,7 +160,7 @@ export function acceptProgram(col: Collision, source: CourseSource, sec: Section
     return null;
   }
 
-  if (source.kind === "race" && sec.to === source.course.cuts?.[0]) {
+  if (!proven && source.kind === "race" && sec.to === source.course.cuts?.[0]) {
     sims.wait ??= newWaitSim(col);
     if (doomedIdle(sims.wait, col, program.states.slice(program.ticks * program.stride, (program.ticks + 1) * program.stride), START_IDLE_TICKS, o.ropeSave !== false)) {
       o.onRejected?.("doomed");
@@ -269,7 +269,9 @@ export function* solveSectionGen(col: Collision, source: CourseSource, sections:
   let quick = false;
   let outOfStates = true;
   let groups = 0;
-  let kept: { route: Route; ahead: number; expanded: number; searcher: PathSearcher; value: number }[] = [];
+  let kept: { route: Route; ahead: number; expanded: number; searcher: PathSearcher | null; value: number }[] = [];
+
+  const proofs: typeof kept = [];
 
   const rv = source.recValue;
   const valueOf = (r: Route): number => (rv === undefined ? 0 : rv(sec.from, sec.to, start, r.states.subarray(r.ticks * r.stride, (r.ticks + 1) * r.stride), r.ticks));
@@ -304,8 +306,19 @@ export function* solveSectionGen(col: Collision, source: CourseSource, sections:
       if (cut < 0) return;
 
       if (a === 0 && lossy && firstCrossing(col, own, route) < 0) return;
-      const program = acceptProgram(col, source, sec, start, a <= 0 ? route : cutRoute(route, cut), o, sims, exitX, exitY);
-      if (program === null) return;
+      let refused = "";
+
+      const provable = (o.lookProof === true && a > 0) || (o.exitProof === true && sec.tele === true);
+      const told = provable ? { ...o, onRejected: (why: string): void => ((refused = why), o.onRejected?.(why)) } : o;
+      const program = acceptProgram(col, source, sec, start, a <= 0 ? route : cutRoute(route, cut), told, sims, exitX, exitY);
+      if (program === null) {
+        if (refused !== "doomed") return;
+
+        const proof = acceptProgram(col, source, sec, start, a <= 0 ? route : cutRoute(route, cut), { ...o, onRejected: undefined }, sims, exitX, exitY, true);
+
+        if (proof !== null) proofs.push({ route: proof, ahead: a, expanded: route.expanded, searcher: null, value: valueOf(proof) });
+        return;
+      }
       found.push({ route: program, order, expanded: route.expanded, value: valueOf(program) });
     });
 
@@ -352,6 +365,16 @@ export function* solveSectionGen(col: Collision, source: CourseSource, sections:
       distinct.push(c);
     }
     kept = distinct;
+  }
+
+  if (kept.length === 0 && proofs.length > 0) {
+    proofs.sort((p, q) => p.value - q.value || p.route.ticks - q.route.ticks);
+    for (const c of proofs) {
+      if (kept.length >= keep) break;
+      if (kept.some((d) => sameEnd(d.route, c.route, rv !== undefined, airAt(c.route)))) continue;
+      kept.push(c);
+    }
+    quick = false;
   }
   const ms = performance.now() - t0;
   const cands: Solved[] = kept.map((c) => ({ route: c.route, goal: own, ahead: c.ahead, sim, expanded: c.expanded, ms, searcher: c.searcher }));

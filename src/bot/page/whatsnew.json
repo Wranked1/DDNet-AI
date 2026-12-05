@@ -1,5 +1,24 @@
 [
  {
+  "id": "2026.12.05",
+  "ru": [
+   "Рейс: готовый маршрут для карты 2+2=green идёт вместе с ботом. Готовых маршрутов теперь 9: Fly out of hell, Fly to the Legends 2, Flappy Bird, Cavity, Old Style, Verification 2, Verification 3.3, Buckle Up, 2+2=green.",
+   "В окне на компьютере в «Тестовых функциях» три новых переключателя для соло-рейса. Каждый выключен по умолчанию и читается при запуске бота; с выключенными поиск маршрута идёт как раньше. Это пробы: что каждая показала в проверках, написано ниже.",
+   "«Соло-рейс: заход за оружием»: когда поиск маршрута встал у стены, бот пробует путь через оружие в стороне от трассы и возвращается, если это не помогло. В проверке на карте 2+2=green без готового маршрута бот сам свернул к гранате примерно на 9-й минуте поиска, досчитал маршрут ещё минут через 6 и прошёл карту на сервере за 59,66 с.",
+   "«Соло-рейс: новые приёмы старта»: поиск пробует новые способы разбега и выхода со старта. В проверках поиска без сервера на картах Grid и Hermit старт нашёлся (раньше не находился), на Sunburst нашёлся быстрее, на Alpha чуть медленнее; целого маршрута на новой карте с ними пока нет, в игре не проверено.",
+   "«Соло-рейс по часам сервера»: карты с драггерами, плазменными турелями и движущимися лазерами бот ищет и бежит по часам сервера, а не без них. В живой проверке на карте Heraconx бот сверил часы с сервером и раз за разом повторял найденную часть маршрута, но эта часть кончается у стены, не доходя до драггеров: целого маршрута и финиша с ним пока нет.",
+   "В клиенте есть телеметрия (выключается в настройках)."
+  ],
+  "en": [
+   "Race: a ready route for the map 2+2=green comes with the bot. There are 9 ready routes now: Fly out of hell, Fly to the Legends 2, Flappy Bird, Cavity, Old Style, Verification 2, Verification 3.3, Buckle Up, 2+2=green.",
+   "The window on a computer has three new switches for the solo race under \"Test features\". Each is off by default and read when the bot starts; with them off the route search works as before. These are trials: what each showed in the checks is said below.",
+   "\"Solo race: detour for a weapon\": when the route search stops at a wall, the bot tries a way through a weapon off the course and comes back when that does not help. In a check on 2+2=green with no ready route the bot turned to the grenade by itself after about 9 minutes of search, had the whole route about 6 minutes later and finished the map on a server in 59.66 s.",
+   "\"Solo race: new start moves\": the search tries new run-ups and ways off the start. In checks of the search without a server the start was found on Grid and Hermit (it was not before), sooner on Sunburst and a little later on Alpha; no whole route on a new map has come of them yet, and nothing was checked in a game.",
+   "\"Solo race on the server's clock\": maps with draggers, plasma turrets and moving lasers are searched and run on the server's clock instead of without them. In a live check on the map Heraconx the bot matched the server's clock and replayed the found part of its route run after run, but that part ends at a wall before the draggers: there is no whole route and no finish with it yet.",
+   "The client has telemetry (can be turned off in the settings)."
+  ]
+ },
+ {
   "id": "2026.12.04",
   "ru": [
    "Рейс: бот один проходит DDRace-карту от старта до финиша, второй бот не нужен. Режим включён сразу: на рейс-карте нажми кнопку «Рейс» или напиши !style ddrace. Готовый маршрут идёт вместе с ботом для 8 карт: Fly out of hell, Fly to the Legends 2, Flappy Bird, Cavity, Old Style, Verification 2, Verification 3.3, Buckle Up. На остальных картах бот ищет маршрут сам, бегает найденную часть и ищет дальше; сложные карты он пока обычно не проходит до конца. Выключается в настройках окна («Режимы игры») или !solorace off.",

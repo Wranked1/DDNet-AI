@@ -9,9 +9,11 @@ import type { SwitchTarget } from "../core/collision.ts";
 import { freezeTicksOf } from "../core/collision.ts";
 import { evolveCore, needsEvolve } from "../demo/reckoning.ts";
 import type { ProjectileState, TeeState, WorldView } from "../core/types.ts";
-import { CHARACTERFLAG_WEAPON_NINJA, WEAPON_GRENADE, WEAPON_GUN, WEAPON_HAMMER, WEAPON_LASER, WEAPON_NINJA, WEAPON_SHOTGUN } from "../core/types.ts";
+import { CHARACTERFLAG_SOLO, CHARACTERFLAG_WEAPON_NINJA, WEAPON_GRENADE, WEAPON_GUN, WEAPON_HAMMER, WEAPON_LASER, WEAPON_NINJA, WEAPON_SHOTGUN } from "../core/types.ts";
 import { PHYSICAL_SIZE, SERVER_TICK_SPEED, TUNING } from "../core/tuning.ts";
 import { Projectile } from "../core/projectile.ts";
+import { LASERTYPE_DRAGGER, LASERTYPE_FREEZE, LASERTYPE_GUN, LASERTYPE_PLASMA } from "../core/liveClock.ts";
+import type { LiveLaser, LivePickup, LiveProjectile, LiveTee } from "../core/liveClock.ts";
 import { loadMapCollision } from "../map/loadMap.ts";
 import { calculateUuid, NETOBJTYPE_PROJECTILE } from "../demo/snapshot.ts";
 
@@ -88,6 +90,7 @@ export function uuidInts(name: string): number[] {
 }
 const DDNET_PROJECTILE_UUID = uuidInts("ddnet-projectile@netobj.ddnet.tw");
 const DDNET_LASER_UUID = uuidInts("laser@netobj.ddnet.tw");
+const DDNET_PICKUP_UUID = uuidInts("pickup@netobj.ddnet.tw");
 
 const DDNET_PLAYER_UUID = uuidInts("player@netobj.ddnet.tw");
 
@@ -254,6 +257,14 @@ export class LiveWorld implements WorldView {
   private projectilesList: ProjectileState[] = [];
   private lasersList: ProjectileState[] = [];
 
+  readonly clockLasers: LiveLaser[] = [];
+
+  readonly clockProjectiles: LiveProjectile[] = [];
+  readonly clockPickups: LivePickup[] = [];
+  readonly clockTees: LiveTee[] = [];
+
+  clockOn = false;
+
   private readonly flagsById = new Map<number, number>();
 
   switches: LiveSwitches | null = null;
@@ -357,13 +368,24 @@ export class LiveWorld implements WorldView {
     }
 
     const projType = raw === undefined ? -1 : exTypeId(raw, DDNET_PROJECTILE_UUID);
+    this.clockProjectiles.length = 0;
     if (raw !== undefined && projType !== -1) {
       for (const it of raw) {
         if (it.type_id !== projType) continue;
         const p = projectileFromItem(projType, this.projectilesList.length, it.data, tick);
-        if (p) this.projectilesList.push(p);
+        if (p) {
+          this.projectilesList.push(p);
+
+          if (this.clockOn) this.clockProjectiles.push({ id: it.id, x0: p.spawnPos.x, y0: p.spawnPos.y, dirX: p.dir.x, dirY: p.dir.y, startTick: p.startTick, owner: p.owner, weapon: p.type });
+        }
       }
     }
+
+    const pickupType = !this.clockOn || raw === undefined ? -1 : exTypeId(raw, DDNET_PICKUP_UUID);
+    this.clockPickups.length = 0;
+    if (this.clockOn && raw !== undefined && pickupType !== -1) for (const it of raw) if (it.type_id === pickupType && it.data.length >= 2) this.clockPickups.push({ x: it.data[0], y: it.data[1] });
+    this.clockTees.length = 0;
+    if (this.clockOn) for (const t of this.tees.values()) if (t.alive) this.clockTees.push({ id: t.id, x: t.pos.x, y: t.pos.y, solo: ((t.ddnetFlags ?? 0) & CHARACTERFLAG_SOLO) !== 0, vx: t.vel.x, vy: t.vel.y });
 
     this.lasersList = [];
     const lasers = unpacker.AllObjLaser;
@@ -383,11 +405,16 @@ export class LiveWorld implements WorldView {
     }
 
     const laserType = raw === undefined ? -1 : exTypeId(raw, DDNET_LASER_UUID);
+
+    this.clockLasers.length = 0;
     if (raw !== undefined && laserType !== -1) {
       for (const it of raw) {
         if (it.type_id !== laserType || it.data.length < 6) continue;
         const d = it.data;
         const kind = d.length > 6 ? d[6] : LASERTYPE_RIFLE;
+
+        if (this.clockOn && (kind === LASERTYPE_FREEZE || kind === LASERTYPE_DRAGGER || kind === LASERTYPE_GUN || kind === LASERTYPE_PLASMA))
+          this.clockLasers.push({ toX: d[0], toY: d[1], fromX: d[2], fromY: d[3], type: kind, owner: d[5], startTick: d[4], number: d.length > 7 ? d[7] : undefined, subtype: d.length > 8 ? d[8] : undefined, id: it.id });
         this.lasersList.push({
           spawnPos: { x: d[2], y: d[3] },
           dir: { x: 0, y: 0 },
@@ -471,6 +498,14 @@ export class LiveWorld implements WorldView {
 
   projectiles(): ProjectileState[] {
     return this.projectilesList;
+  }
+
+  applyDrag(beams: (id: number) => number[] | undefined): void {
+    for (const tee of this.tees.values()) tee.dragFor = beams(tee.id);
+  }
+
+  applyPlasma(of: (id: number) => TeeState["plasmaFor"]): void {
+    for (const tee of this.tees.values()) tee.plasmaFor = of(tee.id);
   }
 
   lasers(): ProjectileState[] {

@@ -12,7 +12,7 @@ import type { CourseSource } from "./goresMap.ts";
 import type { Solved } from "./goresSolve.ts";
 import { SAME_END_PX, SAME_END_SPEED, acceptProgram } from "./goresSolveGen.ts";
 import type { SolveMany } from "./goresSolveGen.ts";
-import { ARM_FLAG, DEFAULT_SEARCH, FIRE_FLAG, MACRO_TICKS, MACRO_WAIT, PathSearcher, SHOT_FLIGHT_TICKS, THROW_DIRS, decodeMacro, encodeFire, encodeMacro, fieldZeroAt, fireHeldAt, fireWeaponOf, frozenPassOn, goalReached, macroInput, replayProgram, teleportMove } from "./pathfind.ts";
+import { ARM_FLAG, DEFAULT_SEARCH, FIRE_FLAG, MACRO_TICKS, MACRO_WAIT, PathSearcher, SHOT_FLIGHT_TICKS, THROW_DIRS, decodeMacro, encodeFire, encodeMacro, fieldZeroAt, fireHeldAt, fireWeaponOf, frozenPassOn, goalReached, grounded, macroInput, replayProgram, teleportMove } from "./pathfind.ts";
 import type { PathGoal, PathSearchOpts, Route, TileBox } from "./pathfind.ts";
 import type { ShotsState, SimWorld } from "../core/world.ts";
 import type { RecGuide } from "./recGuide.ts";
@@ -35,6 +35,8 @@ export type SoloExploreOpts = {
   anchors: number;
 
   fireP: number;
+
+  rocketP: number;
 
   runP: number;
 
@@ -99,7 +101,7 @@ export const MAX_VEL_DIRS = 8;
 
 export const BATCH_EXPLORE_KEYS: readonly (keyof SoloExploreOpts)[] = ["seed", "maxTicks", "keep", "sectionTiles", "freezeOk", "guide", "value"];
 
-export const DEFAULT_SOLO_EXPLORE: SoloExploreOpts = { seed: 1, maxTicks: 10_000_000, cap: 60_000, memBytes: 200_000_000, macroP: 0.7, macroMin: 1, macroMax: 10, repeatDecision: 0.6, halfP: 0.25, jumpP: 0.25, anchors: 8, fireP: 0.25, runP: 0, minChunk: 4, maxChunk: 32, longShare: 0.3, longChunk: 96, repeat: 0.8, anchorAimP: 0.7, sample: 16, floor: 0.02, progTiles: 1, sectionTiles: 0, posTiles: 2, velDirs: 0, elites: 3, eliteWeights: [1, 1, 1], eliteSpeedMargin: 0.5, windowTicks: Infinity, freezeOk: FREEZE_OK_TICKS, freezeLure: true, teleCells: true, emptyProof: true, zoneScore: false, keep: 4, moreTicks: 1_000_000, soundTicks: SOUND_TICKS, flightTicks: 150, unsoundCap: 6000, endPx: 24, endSpeed: 3, verify: false, clock: null, timeLimitMs: Infinity, guide: null, guideBucket: 8, guideDevTiles: 2, value: null, delayedBlast: false };
+export const DEFAULT_SOLO_EXPLORE: SoloExploreOpts = { seed: 1, maxTicks: 10_000_000, cap: 60_000, memBytes: 200_000_000, macroP: 0.7, macroMin: 1, macroMax: 10, repeatDecision: 0.6, halfP: 0.25, jumpP: 0.25, anchors: 8, fireP: 0.25, rocketP: 0, runP: 0, minChunk: 4, maxChunk: 32, longShare: 0.3, longChunk: 96, repeat: 0.8, anchorAimP: 0.7, sample: 16, floor: 0.02, progTiles: 1, sectionTiles: 0, posTiles: 2, velDirs: 0, elites: 3, eliteWeights: [1, 1, 1], eliteSpeedMargin: 0.5, windowTicks: Infinity, freezeOk: FREEZE_OK_TICKS, freezeLure: true, teleCells: true, emptyProof: true, zoneScore: false, keep: 4, moreTicks: 1_000_000, soundTicks: SOUND_TICKS, flightTicks: 150, unsoundCap: 6000, endPx: 24, endSpeed: 3, verify: false, clock: null, timeLimitMs: Infinity, guide: null, guideBucket: 8, guideDevTiles: 2, value: null, delayedBlast: false };
 
 export type SoloGuide = {
   fieldAt(px: number, py: number): number;
@@ -112,7 +114,7 @@ export type SoloGuide = {
 
 export type SoloEnd = { ticks: number; sound: boolean; score: number; value?: number; replay: Pick<Route, "ticks" | "codes" | "edgeTicks" | "inputs" | "states" | "freezes" | "stride">; whole?: { codes: number[]; edgeTicks: number[] } };
 
-export type SoloCounters = { simTicks: number; chunks: number; macroChunks: number; runChunks: number; cells: number; created: number; replaced: number; dropped: number; mismatch: number; checks: number; bestScore: number; bestX: number; bestY: number; maxCells: number; maxSlots: number; keyClash: number; progBucket: number; ends: number; unsound: number; proven: number; firstEndAt: number; deaths: number; frozenOut: number; shotNodes: number; bestZone?: number; nearZone?: number; teleCells?: number; thawUnproven?: number; emptyProofs?: number; zoneScore?: number };
+export type SoloCounters = { simTicks: number; chunks: number; macroChunks: number; runChunks: number; cells: number; created: number; replaced: number; dropped: number; mismatch: number; checks: number; bestScore: number; bestX: number; bestY: number; maxCells: number; maxSlots: number; keyClash: number; progBucket: number; ends: number; unsound: number; proven: number; firstEndAt: number; deaths: number; frozenOut: number; rockets: number; shotNodes: number; bestZone?: number; nearZone?: number; teleCells?: number; thawUnproven?: number; emptyProofs?: number; zoneScore?: number };
 export type SoloExplored = { ends: SoloEnd[]; counters: SoloCounters };
 
 const NO_RUN = 2;
@@ -388,7 +390,7 @@ export function* exploreSoloGen(col: Collision, start: Float64Array, goal: PathG
   const o: SoloExploreOpts = { ...DEFAULT_SOLO_EXPLORE, ...opts };
 
   const velDirs = o.velDirs > 0 ? Math.min(MAX_VEL_DIRS, Math.floor(o.velDirs)) : 0;
-  const counters: SoloCounters = { simTicks: 0, chunks: 0, macroChunks: 0, runChunks: 0, cells: 0, created: 0, replaced: 0, dropped: 0, mismatch: 0, checks: 0, bestScore: 0, bestX: 0, bestY: 0, maxCells: 0, maxSlots: 0, keyClash: 0, progBucket: 0, ends: 0, unsound: 0, proven: 0, firstEndAt: -1, deaths: 0, frozenOut: 0, shotNodes: 0, bestZone: Infinity, nearZone: Infinity, teleCells: 0 };
+  const counters: SoloCounters = { simTicks: 0, chunks: 0, macroChunks: 0, runChunks: 0, cells: 0, created: 0, replaced: 0, dropped: 0, mismatch: 0, checks: 0, bestScore: 0, bestX: 0, bestY: 0, maxCells: 0, maxSlots: 0, keyClash: 0, progBucket: 0, ends: 0, unsound: 0, proven: 0, firstEndAt: -1, deaths: 0, frozenOut: 0, rockets: 0, shotNodes: 0, bestZone: Infinity, nearZone: Infinity, teleCells: 0 };
   if (o.maxTicks <= 0) return { ends: [], counters };
   const w: SimWorld = soloWorld(col);
   const replayW: SimWorld = soloWorld(col);
@@ -929,6 +931,16 @@ export function* exploreSoloGen(col: Collision, start: Float64Array, goal: PathG
     return encodeMacro({ dir, jump: 0, hook: 0, ang: 0 });
   };
 
+  const rocketShotOf = (offer: readonly number[]): number => {
+    if (!grounded(col, core.pos.x, core.pos.y)) return -1;
+    for (let k = offer.length - 1; k >= 0; k--) {
+      const c = offer[k];
+      if (c < 0 || (c & (FIRE_FLAG | ARM_FLAG)) === 0) return -1;
+      if ((c & FIRE_FLAG) !== 0 && fireWeaponOf(c) === WEAPON_GRENADE) return c;
+    }
+    return -1;
+  };
+
   const rawSlot = (): number => {
     const dir = rng.next() < 0.5 ? preferDir() : rng.int(3) - 1;
     const jump = rng.next() < 0.15 ? 1 : 0;
@@ -1007,6 +1019,27 @@ export function* exploreSoloGen(col: Collision, start: Float64Array, goal: PathG
         guide.macrosAt(buf, 0, offer);
 
         if (o.delayedBlast && guide.farAims !== undefined) addLobs(offer, core.pos.x, core.pos.y);
+
+        if (o.rocketP > 0 && s + 3 <= limit) {
+          const shot = rocketShotOf(offer);
+          if (shot >= 0 && rng.next() < o.rocketP) {
+            const dir = rng.int(3) - 1;
+            const hook = decodeMacro(shot).hook === 1 ? 1 : 0;
+            const fire = encodeFire({ dir, jump: 0, hook, ang: 0 }, WEAPON_GRENADE, THROW_DIRS / 4);
+            counters.rockets++;
+            prev = fire;
+            d++;
+            const idle = core.hookState === HOOK_IDLE;
+            ended = playSlot(s++, encodeMacro({ dir, jump: 1, hook, ang: 0 }), true, 0, idle);
+            if (ended === 0) ended = playSlot(s++, fire, true, 0, idle);
+            if (ended === 0 && s < limit) ended = playSlot(s++, fire, false, 2, idle);
+            if (!o.delayedBlast) {
+              for (let x = MACRO_TICKS; ended === 0 && x < MACRO_TICKS + SHOT_FLIGHT_TICKS && s < limit && w.liveShotCount() > 0; x += 2) ended = playSlot(s++, fire, false, x, idle);
+              if (ended === 0 && w.liveShotCount() > 0) ended = 1;
+            }
+            continue;
+          }
+        }
         let code = MACRO_WAIT;
         if (prev >= 0 && rng.next() < o.repeatDecision) {
           const c = continuationOf(prev);
@@ -1143,6 +1176,6 @@ export function* exploreSectionGen(col: Collision, source: CourseSource, section
     const ahead = end.score > e.flightTicks && end.score > e.soundTicks ? reach : 0;
     if (program !== null) cands.push({ route: program, goal: own, ahead, sim: c.simTicks, expanded: 0, ms, searcher: null, ...(ahead > 0 && end.whole !== undefined ? { whole: end.whole } : {}) });
   }
-  const note = `${found.ends.length} ends${found.ends.length > 0 ? ` (${found.ends.map((x) => `${x.ticks}t${x.score > Math.max(e.flightTicks, e.soundTicks) ? " proven" : x.sound ? ` lives ${x.score}` : " unsound"}${x.value !== undefined ? ` value ${x.value.toFixed(0)}` : ""}`).join(", ")}; ${cands.length} kept${refused.size > 0 ? `, refused: ${[...refused].map(([w, n]) => `${w} ${n}`).join(", ")}` : ""}; the first sound one after ${c.firstEndAt} ticks)` : ""}, ${c.unsound} crossings not sound, ${reach > 0 ? `a look of ${reach} gates with ${c.proven} crossings proven, ` : ""}${c.simTicks} ticks, window ${window}, ${c.maxCells} cells (${c.created} made, ${c.replaced} bettered, ${c.dropped} dropped, ${c.maxSlots} states, bucket ${c.progBucket.toFixed(1)}), best progress ${c.bestScore.toFixed(0)} of ${c.zoneScore !== undefined ? `${c.zoneScore} zone tiles (THE ZONE SCORE)` : Number.isFinite(f0) ? f0.toFixed(0) : "?"} ${c.bestScore > 0 ? `at tile ${(c.bestX / TILE).toFixed(1)},${(c.bestY / TILE).toFixed(1)} (${zoneSaid(c.bestZone)}; ` : "(no state scored above the start; "}the nearest state ${zoneSaid(c.nearZone)})${(c.teleCells ?? 0) > 0 ? `, ${c.teleCells} states before a teleport not stored` : ""}${(c.thawUnproven ?? 0) > 0 ? `, ${c.thawUnproven} crossings met at a thaw left unproven` : ""}${(c.emptyProofs ?? 0) > 0 ? `, ${c.emptyProofs} plays to the further gate proved nothing` : ""}, ${c.macroChunks}/${c.chunks} macro chunks${c.runChunks > 0 ? `, ${c.runChunks} run` : ""}, ${c.deaths} deaths, ${c.frozenOut} frozen out, ${c.mismatch} replay mismatches`;
+  const note = `${found.ends.length} ends${found.ends.length > 0 ? ` (${found.ends.map((x) => `${x.ticks}t${x.score > Math.max(e.flightTicks, e.soundTicks) ? " proven" : x.sound ? ` lives ${x.score}` : " unsound"}${x.value !== undefined ? ` value ${x.value.toFixed(0)}` : ""}`).join(", ")}; ${cands.length} kept${refused.size > 0 ? `, refused: ${[...refused].map(([w, n]) => `${w} ${n}`).join(", ")}` : ""}; the first sound one after ${c.firstEndAt} ticks)` : ""}, ${c.unsound} crossings not sound, ${reach > 0 ? `a look of ${reach} gates with ${c.proven} crossings proven, ` : ""}${c.simTicks} ticks, window ${window}, ${c.maxCells} cells (${c.created} made, ${c.replaced} bettered, ${c.dropped} dropped, ${c.maxSlots} states, bucket ${c.progBucket.toFixed(1)}), best progress ${c.bestScore.toFixed(0)} of ${c.zoneScore !== undefined ? `${c.zoneScore} zone tiles (THE ZONE SCORE)` : Number.isFinite(f0) ? f0.toFixed(0) : "?"} ${c.bestScore > 0 ? `at tile ${(c.bestX / TILE).toFixed(1)},${(c.bestY / TILE).toFixed(1)} (${zoneSaid(c.bestZone)}; ` : "(no state scored above the start; "}the nearest state ${zoneSaid(c.nearZone)})${(c.teleCells ?? 0) > 0 ? `, ${c.teleCells} states before a teleport not stored` : ""}${(c.thawUnproven ?? 0) > 0 ? `, ${c.thawUnproven} crossings met at a thaw left unproven` : ""}${(c.emptyProofs ?? 0) > 0 ? `, ${c.emptyProofs} plays to the further gate proved nothing` : ""}, ${c.macroChunks}/${c.chunks} macro chunks${c.runChunks > 0 ? `, ${c.runChunks} run` : ""}, ${c.deaths} deaths, ${c.frozenOut} frozen out${c.rockets > 0 ? `, ${c.rockets} rocket jumps` : ""}, ${c.mismatch} replay mismatches`;
   return { cands, sim: c.simTicks, quick: false, exhausted: false, counters: c, note };
 }

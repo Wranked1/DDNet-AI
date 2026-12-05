@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import type { Collision, MapRules } from "../core/collision.ts";
 import { pickupsOf, rulesDiffOf } from "../core/collision.ts";
-import { LIGHT_EVAL_TICKS, PLASMA_RATE, PLASMA_REACH, clockworkOf, telegunInPlay, weaponTeleTiles } from "../core/clockwork.ts";
+import { LIGHT_EVAL_TICKS, PLASMA_RATE, PLASMA_REACH, clockDependent, clockworkOf, telegunInPlay, weaponTeleTiles } from "../core/clockwork.ts";
+import { clockAlike, clockPeriodOf } from "../core/liveClock.ts";
 import { TILE_TELECHECKIN, TILE_TELECHECKINEVIL, TILE_TELECHECKOUT, TILE_TELEOUT, TUNE_ZONE_COUNT, TUNING } from "../core/tuning.ts";
 import { emptyInput } from "../core/types.ts";
 import type { PlayerInput } from "../core/types.ts";
@@ -85,6 +86,10 @@ export type MapSolution = {
   key: string;
 
   clockBase?: number;
+
+  clockOut?: boolean;
+
+  clockEvery?: number;
   cutEvery: number;
   sections: SolvedSection[];
 
@@ -101,9 +106,76 @@ export type MapSolution = {
   shots?: number;
 
   ladder?: SoloLadderState;
+
+  recipe?: CourseRecipe;
+
+  touch?: number[][];
 };
 
-export type SoloLadderState = { rung: string; at: number; tried: string[]; passed: string[]; armed: boolean; stood?: number };
+export type CourseRecipe = { touch?: number[][]; doors?: boolean; timeCps?: boolean; finishTeleLast?: boolean; mode?: "strict" | "fallback"; clockOut?: true };
+export const COURSE_RECIPE_FIELDS: readonly (keyof CourseRecipe)[] = ["touch", "doors", "timeCps", "finishTeleLast", "mode", "clockOut"];
+
+export const COURSE_TOUCH_SETS = 8;
+export const COURSE_TOUCH_TILES = 64;
+export function solutionTouch(sol: { touch?: unknown }, tiles: number): number[][] | null {
+  const t = sol.touch;
+  if (!Array.isArray(t) || t.length === 0 || t.length > COURSE_TOUCH_SETS) return null;
+  const out: number[][] = [];
+  for (const set of t as unknown[]) {
+    if (!Array.isArray(set) || set.length === 0 || set.length > COURSE_TOUCH_TILES) return null;
+    if (!(set as unknown[]).every((i) => typeof i === "number" && Number.isInteger(i) && i >= 0 && i < tiles)) return null;
+    out.push([...(set as number[])]);
+  }
+  return out;
+}
+
+export function recipeOf(said: unknown, tiles: number): { recipe: CourseRecipe } | { why: string } {
+  if (typeof said !== "object" || said === null || Array.isArray(said)) return { why: "the recipe is no object" };
+  const o = said as Record<string, unknown>;
+  const other = Object.keys(o).find((k) => o[k] !== undefined && !(COURSE_RECIPE_FIELDS as readonly string[]).includes(k));
+  if (other !== undefined) return { why: `the recipe names "${other.slice(0, 40)}", which is no field a stored recipe may carry (${COURSE_RECIPE_FIELDS.join(", ")})` };
+  const recipe: CourseRecipe = {};
+  if (o.touch !== undefined) {
+    const touch = solutionTouch({ touch: o.touch }, tiles);
+    if (touch === null) return { why: `the recipe's touched tiles are not at most ${COURSE_TOUCH_SETS} sets of at most ${COURSE_TOUCH_TILES} tiles of this map` };
+    recipe.touch = touch;
+  }
+  for (const k of ["doors", "timeCps", "finishTeleLast"] as const) {
+    if (o[k] === undefined) continue;
+    if (typeof o[k] !== "boolean") return { why: `the recipe's ${k} is not true or false` };
+    recipe[k] = o[k] as boolean;
+  }
+  if (o.mode !== undefined) {
+    if (o.mode !== "strict" && o.mode !== "fallback") return { why: "the recipe's mode is not strict or fallback" };
+    recipe.mode = o.mode;
+  }
+
+  if (o.clockOut !== undefined) {
+    if (o.clockOut !== true) return { why: "the recipe's clockOut is not true (every solo course is built with the clockwork out)" };
+    recipe.clockOut = true;
+  }
+  return { recipe };
+}
+
+export function recipeKey(r: CourseRecipe): string {
+  return JSON.stringify(COURSE_RECIPE_FIELDS.filter((k) => r[k] !== undefined).map((k) => [k, r[k]]));
+}
+
+export function solutionRecipe(sol: { recipe?: unknown; touch?: unknown }, tiles: number): { flags: CourseRecipe; whole: boolean } | { why: string } | null {
+  if (sol.recipe !== undefined) {
+    const r = recipeOf(sol.recipe, tiles);
+    return "why" in r ? r : { flags: r.recipe, whole: true };
+  }
+  const touch = solutionTouch(sol, tiles);
+  return touch === null ? null : { flags: { touch }, whole: false };
+}
+
+export function courseRecipe(course: Pick<Course, "touch" | "recipe">): { recipe?: CourseRecipe; touch?: number[][] } {
+  if (course.recipe !== undefined) return { recipe: { ...course.recipe, ...(course.recipe.touch !== undefined ? { touch: course.recipe.touch.map((set) => [...set]) } : {}) } };
+  return course.touch !== undefined && course.touch.length > 0 ? { touch: course.touch.map((set) => [...set]) } : {};
+}
+
+export type SoloLadderState = { rung: string; at: number; tried: string[]; passed: string[]; armed: boolean; stood?: number; wallSpent?: number };
 
 export type SourceKind = "gores" | "race";
 
@@ -213,6 +285,16 @@ export type SolverOpts = {
   explore?: boolean;
 
   exploreSound?: boolean;
+
+  shieldArmed?: boolean;
+
+  quickArmed?: boolean;
+
+  armedRunUp?: boolean;
+
+  lookProof?: boolean;
+
+  exitProof?: boolean;
   exploreTicks?: number;
   exploreStarts?: number;
   exploreRangeBatches?: number;
@@ -343,12 +425,17 @@ export function entitiesMarkOf(col: Collision): string | null {
     clock === null || clock.guns.length === 0
       ? ""
       : ` guns ${clock.guns.length}${clock.plasmaReach !== PLASMA_REACH ? ` reach ${clock.plasmaReach}` : ""}${clock.plasmaRate !== PLASMA_RATE ? ` rate ${clock.plasmaRate}` : ""}`;
-  return `|entities ${ENTITIES_VERSION} lights ${clock?.lights.length ?? 0} bullets ${clock?.bullets.length ?? 0} hooktele ${col.hasHookTele ? 1 : 0} base ${clockBaseWord(clock)}${draggers}${moving}${guns}|`;
+  return `|entities ${ENTITIES_VERSION} lights ${clock?.lights.length ?? 0} bullets ${clock?.bullets.length ?? 0} hooktele ${col.hasHookTele ? 1 : 0} base ${clockBaseWord(col, clock)}${draggers}${moving}${guns}|`;
 }
 
-function clockBaseWord(clock: ReturnType<typeof clockworkOf>): string {
+function clockBaseWord(col: Collision, clock: ReturnType<typeof clockworkOf>): string {
   if (clock === null) return "0";
-  return clock.steady && clock.base >= LIGHT_EVAL_TICKS ? "steady" : String(clock.base);
+  if (clock.steady && clock.base >= LIGHT_EVAL_TICKS) return "steady";
+  if (clock.bullets.length === 0 && clock.base > 0) {
+    const p = clockPeriodOf(col);
+    if (p.kind === "periodic" && clock.base >= p.from) return "periodic";
+  }
+  return String(clock.base);
 }
 
 export function clockBaseMismatch(sol: Pick<MapSolution, "clockBase">, col: Collision): string | null {
@@ -356,7 +443,15 @@ export function clockBaseMismatch(sol: Pick<MapSolution, "clockBase">, col: Coll
   if (clock === null) return null;
   const base = sol.clockBase ?? 0;
   if (base === clock.base || (clock.steady && base >= LIGHT_EVAL_TICKS && clock.base >= LIGHT_EVAL_TICKS)) return null;
+  if (!clock.steady && clock.bullets.length === 0 && clockAlike(col, base, clock.base)) return null;
   return `a route of clock base ${base}, this map's is ${clock.base}`;
+}
+
+export function clockOutMismatch(sol: Pick<MapSolution, "clockOut">, col: Collision, full: boolean): string | null {
+  if (sol.clockOut === undefined || !clockDependent(col)) return null;
+  if (sol.clockOut && full) return "a route searched with the clockwork left out, which is no route of the server's clock";
+  if (!sol.clockOut && !full) return "a route searched with the whole clockwork, and this one leaves the clockwork out";
+  return null;
 }
 
 export function raceCourseHash(course: Course): string {
@@ -405,6 +500,9 @@ export function shotsRefusal(sol: Pick<MapSolution, "sections" | "shots">): stri
 export function solutionMismatch(sol: MapSolution, source: CourseSource): string | null {
   const shots = shotsRefusal(sol);
   if (shots !== null) return shots;
+
+  const recipe = solutionRecipe(sol, source.course.width * source.course.height);
+  if (recipe !== null && "why" in recipe) return `a route with a course recipe that is refused (${recipe.why})`;
   const have = sol.kind ?? "gores";
   const want = source.kind ?? "gores";
   if (have !== want) return `a ${have} solution, and the source is ${want}`;
@@ -470,9 +568,9 @@ export function sectionsWithStates<T extends { startState: Float64Array; endStat
   });
 }
 
-export function stitch(col: Collision, sol: MapSolution, first?: Float64Array): Stitched {
+export function stitch(col: Collision, sol: MapSolution, first?: Float64Array, live = false): Stitched {
   const secs = sol.sections;
-  const sim = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true });
+  const sim = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true, liveClock: live });
   sim.addTee(0, { x: 0, y: 0 });
   const S = sim.flatStride;
   const older = isPreNinjaRoute(col, secs, 1);
@@ -519,7 +617,7 @@ export function stitch(col: Collision, sol: MapSolution, first?: Float64Array): 
 }
 
 export function soloWorld(col: Collision): SimWorld {
-  const sim = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true });
+  const sim = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true, liveClock: true });
   sim.addTee(0, { x: 0, y: 0 });
   return sim;
 }

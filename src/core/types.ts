@@ -77,6 +77,10 @@ export type TeeState = {
 
   teleCheckpoint?: number;
 
+  dragFor?: number[];
+
+  plasmaFor?: { clocks: number[]; shots: { gun: number; age: number; dirX: number; dirY: number }[] };
+
   sinceAttack?: number;
 
   attackWeapon?: number;

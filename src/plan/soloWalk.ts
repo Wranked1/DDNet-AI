@@ -5,9 +5,10 @@ import type { CourseSource, MapSolution, SoloLadderState, SolvedSection, SolverE
 import { solveSectionGen } from "./goresSolveGen.ts";
 import { DEFAULT_SOLVER_OPTS, EXPLORE_LEVEL, MapSolver, startKeyOf } from "./goresSolver.ts";
 import type { MapSolverOpts, SectionSolver } from "./goresSolver.ts";
+import { frozenPassOn, setFrozenPass } from "./pathfind.ts";
 import { weaponGatesOf, withWeaponGates } from "./raceCourse.ts";
-import { SOLO_AUTO_KEYS, SOLO_LADDER, SOLO_WALL_TICKS, SoloQuickWall, armedRung, gateToFetch, gatesFor, rungAtWall, soloAutoOptions, soloNeedAt, soloPastWall, soloShapers, soloWalkStep, softTail, spansAtWall, stallTicks } from "./soloAuto.ts";
-import type { SoloRung, SoloRungName, SoloRunEnd, SoloShapers, SoloWallState } from "./soloAuto.ts";
+import { SOLO_AUTO_KEYS, SOLO_LADDER, SOLO_WALL_TICKS, SoloQuickWall, armedRung, frozenWall, gateToFetch, gatesFor, rungAtWall, soloAutoOptions, soloNeedAt, soloPastWall, soloShapers, soloWalkStep, softTail, spansAtWall, stallTicks } from "./soloAuto.ts";
+import type { SoloLocal, SoloRung, SoloRungName, SoloRunEnd, SoloShapers, SoloWallState } from "./soloAuto.ts";
 
 export type SoloSolver = { run(): Generator<number, MapSolution, void>; takeEvents(): SolverEvent[]; stop(why: string): MapSolution; readonly bestRoute: readonly SolvedSection[]; readonly plasmaRejected: number };
 
@@ -16,11 +17,15 @@ export type WalkEvent =
   | (Extract<SolverEvent, { t: "progress" }> & { ladder?: SoloLadderState })
   | { t: "sections"; idx: number; secs: SolvedSection[] };
 
+export const SOLO_START_OPTS: Readonly<Partial<SolverOpts>> = { lookProof: true, exitProof: true, armedRunUp: true, shieldArmed: true, quickArmed: true };
+
 export type SoloWalkOpts = {
 
   resume?: MapSolution | null;
 
   given?: Partial<SolverOpts> & Record<string, unknown>;
+
+  start?: true;
 
   shapers?: SoloShapers;
   gated?: CourseSource;
@@ -56,6 +61,10 @@ export type SoloWalkOpts = {
   exploreFn?: MapSolverOpts["exploreFn"];
 
   runSource?: (rung: SoloRung, gated: boolean) => { source: CourseSource; said: string };
+
+  turn?: (wall: SoloWallState, route: MapSolution, next: SoloRung | null) => string;
+
+  local?: (at: number, frozen: boolean) => SoloLocal | null;
 };
 
 const reachOfSecs = (s: readonly { to: number }[]): number => (s.length === 0 ? -1 : s[s.length - 1].to);
@@ -82,7 +91,9 @@ export function ladderStateOf(raw: unknown, reach: number, ladder: readonly Solo
   if (!nameList(o.tried) || !nameList(o.passed) || typeof o.armed !== "boolean") return null;
 
   if (o.stood !== undefined && o.stood !== SOLO_WALK_VERSION) return null;
-  return { rung: o.rung, at: o.at, tried: [...o.tried], passed: [...o.passed], armed: o.armed, ...(o.stood === SOLO_WALK_VERSION ? { stood: SOLO_WALK_VERSION } : {}) };
+
+  if (o.wallSpent !== undefined && !(typeof o.wallSpent === "number" && Number.isFinite(o.wallSpent) && o.wallSpent >= 0)) return null;
+  return { rung: o.rung, at: o.at, tried: [...o.tried], passed: [...o.passed], armed: o.armed, ...(o.stood === SOLO_WALK_VERSION ? { stood: SOLO_WALK_VERSION } : {}), ...(o.wallSpent !== undefined ? { wallSpent: o.wallSpent as number } : {}) };
 }
 
 type StartCount = { searches: number; found: boolean; quick: boolean };
@@ -228,7 +239,7 @@ export class SoloWalk {
     const ladder = this.ladder;
     const along = this.made.course.along;
     const lastPath = this.made.course.path.length - 1;
-    const given = this.o.given ?? {};
+    const given = this.o.start === true ? { ...this.o.given, ...SOLO_START_OPTS } : (this.o.given ?? {});
     const scale = this.o.scale ?? 1;
     const wallBudget = this.o.wall ?? SOLO_WALL_TICKS;
     const ignored = SOLO_AUTO_KEYS.filter((k) => given[k] !== undefined);
@@ -256,6 +267,13 @@ export class SoloWalk {
       this.state = { ...goOn };
       this.best = resume.sections.slice();
       this.rungIx = Math.max(0, ladder.findIndex((r) => r.name === goOn.rung));
+
+      const turn = this.o.turn?.({ at: goOn.at, tried: new Set(goOn.tried as SoloRungName[]), passed: new Set(goOn.passed as SoloRungName[]) }, resume, null) ?? "";
+      if (turn !== "") {
+        this.line(`the wall at path ${goOn.at} stood on an earlier visit (tried there ${goOn.tried.join(", ")}); ${turn}`);
+        this.stopped = turn;
+        return this.over(resume, ladder[this.rungIx], turn);
+      }
       this.stands = `${goOn.at} (stood on an earlier visit: tried ${goOn.tried.join(", ")})`;
       this.stopped = `the wall at path ${goOn.at} stands`;
       this.line(`the wall at path ${goOn.at} stood on an earlier visit (tried there ${goOn.tried.join(", ")}): not searched again`);
@@ -265,6 +283,8 @@ export class SoloWalk {
       this.rungIx = Math.max(0, ladder.findIndex((r) => r.name === goOn.rung));
       wall = { at: goOn.at, tried: new Set(goOn.tried as SoloRungName[]), passed: new Set(goOn.passed as SoloRungName[]) };
       armed = goOn.armed;
+
+      advanceSim = this.sim - (goOn.wallSpent ?? 0);
       this.state = { ...goOn };
       this.line(`going on at rung ${goOn.rung} (the wall at path ${goOn.at}, tried there ${goOn.tried.length === 0 ? "none" : goOn.tried.join(", ")}) from the stored route's path ${reachOfSol(resume)}`);
     }
@@ -284,7 +304,10 @@ export class SoloWalk {
       const open = this.o.openExplore === true && !firstRun;
       const openAt = open ? [...this.starts].filter(([, r]) => r.searches >= EXPLORE_LEVEL + 1 && !r.found && !r.quick).map(([k]) => k) : [];
       if (open) this.line(`open explore: ${openAt.length} starts searched through level ${EXPLORE_LEVEL} with no program`);
-      const runOpts = { ...soloAutoOptions({ ...given, auto: true }, rung, sh), ...(escalation ? { resumeSoft: soft } : {}), ...(openAt.length > 0 ? { openAt } : {}) };
+
+      const local = at >= 0 ? (this.o.local?.(at, frozenWall(sh, this.made.course, at)) ?? null) : null;
+      const rungOpts = soloAutoOptions({ ...given, auto: true }, rung, sh);
+      const runOpts = { ...rungOpts, ...(local?.exploreOpts !== undefined ? { exploreOpts: { ...(rungOpts.exploreOpts ?? {}), ...local.exploreOpts } } : {}), ...(escalation ? { resumeSoft: soft } : {}), ...(openAt.length > 0 ? { openAt } : {}) };
       const picked = this.o.runSource?.(rung, gated);
       const runSource = picked?.source ?? (gated ? this.gatedSrc : this.plainSrc);
       const sourceSaid = picked?.said ?? (gatesOn ? (runSource !== this.made ? " with the weapon gates" : " without the weapon gates") : "");
@@ -292,7 +315,7 @@ export class SoloWalk {
       if (gated) armed = true;
       this.state = { rung: ladder[this.rungIx].name, at: wall?.at ?? -1, tried: wall === null ? [] : [...wall.tried], passed: wall === null ? [] : [...wall.passed], armed };
       const fromSaid = firstRun && resume !== null ? `from ${this.o.resumeName ?? "the stored route"}'s path ${at} (if the solver takes it)` : `from path ${at}`;
-      this.line(`rung ${rung.name}${rung.flight !== ladder[this.rungIx].flight ? ` (no flight: no span at the wall)` : ""}${sourceSaid} ${fromSaid}${soft > 0 ? ` (the last ${soft} sections unsettled${back >= 0 ? `, back to the gate at ${back}` : ""})` : ""}: ${JSON.stringify({ ...runOpts, search: undefined })}`);
+      this.line(`rung ${rung.name}${rung.flight !== ladder[this.rungIx].flight ? ` (no flight: no span at the wall)` : ""}${sourceSaid} ${fromSaid}${soft > 0 ? ` (the last ${soft} sections unsettled${back >= 0 ? `, back to the gate at ${back}` : ""})` : ""}${local !== null ? ` (${local.said})` : ""}: ${JSON.stringify({ ...runOpts, search: undefined })}`);
       const runSim0 = this.sim;
       const stall = stallTicks(rung, scale);
       let saidCrossed = false;
@@ -359,33 +382,40 @@ export class SoloWalk {
 
       let took = -1;
       let dropState = false;
-      for (;;) {
-        const r = gen.next();
-        this.flush(solver, lastPath);
 
-        if (first && onState && resume !== null && took !== resume.sections.length) {
-          if (r.done !== true) {
-            this.sim += r.value;
-            solver.stop("the stored route was not taken whole");
-            this.flush(solver, lastPath);
-          }
-          dropState = true;
-          sol = resume;
-          break;
-        }
-        if (r.done === true) {
-          sol = r.value;
-          break;
-        }
-        this.sim += r.value;
-        const why = stopWhy();
-        if (why !== "") {
-          sol = solver.stop(why);
+      const frozenPassWas = frozenPassOn();
+      if (local?.frozenPass === true) setFrozenPass(true);
+      try {
+        for (;;) {
+          const r = gen.next();
           this.flush(solver, lastPath);
-          stoppedWhy = why;
-          break;
+
+          if (first && onState && resume !== null && took !== resume.sections.length) {
+            if (r.done !== true) {
+              this.sim += r.value;
+              solver.stop("the stored route was not taken whole");
+              this.flush(solver, lastPath);
+            }
+            dropState = true;
+            sol = resume;
+            break;
+          }
+          if (r.done === true) {
+            sol = r.value;
+            break;
+          }
+          this.sim += r.value;
+          const why = stopWhy();
+          if (why !== "") {
+            sol = solver.stop(why);
+            this.flush(solver, lastPath);
+            stoppedWhy = why;
+            break;
+          }
+          yield r.value;
         }
-        yield r.value;
+      } finally {
+        if (local?.frozenPass === true) setFrozenPass(frozenPassWas);
       }
       this.onSection = () => {};
       this.onNote = () => {};
@@ -429,6 +459,15 @@ export class SoloWalk {
       const skippedSaid = step.skipped.length > 0 ? `; skipped ${step.skipped.map((x) => `${x.name} (${x.why})`).join(", ")}` : "";
       const last = route.sections[route.sections.length - 1];
       const secSaid = last === undefined ? "no section yet" : `after section ${route.sections.length - 1} ${last.from}-${last.to}`;
+
+      const turn = this.o.turn?.(step.wall, route, step.kind === "next" ? ladder[step.next] : null) ?? "";
+      if (turn !== "") {
+        this.line(`wall at path ${P} (${secSaid}): ${why}${skippedSaid}; ${turn}`);
+        this.stopped = turn;
+
+        this.state = { rung: step.kind === "next" ? ladder[step.next].name : ladder[this.rungIx].name, at: wall.at, tried: [...wall.tried], passed: [...wall.passed], armed, ...(step.kind === "stands" ? { stood: SOLO_WALK_VERSION } : {}), wallSpent: this.sim - advanceSim };
+        return this.over(route, lastRung, turn);
+      }
       if (step.kind === "stands") {
         this.stands = `${P} (${step.budget ? `its ${((wallBudget * scale) / 1e6).toFixed(1)}M counted ticks spent` : "every rung tried"}: tried ${[...step.wall.tried].join(", ")})`;
         this.line(`the wall at path ${P} (${secSaid}) stands: ${why}${step.budget ? "" : "; every rung has been tried there"}${skippedSaid}`);

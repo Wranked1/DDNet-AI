@@ -1,9 +1,9 @@
 import { Worker } from "node:worker_threads";
 import type { Collision, CollisionSnapshot } from "../core/collision.ts";
 import { FLAT_STRIDE, MAX_FLAT_STRIDE } from "../core/world.ts";
-import { PHYSICS_VERSION, SHOTS_VERSION, SOLUTION_VERSION, raceCourseHash, shotsRefusal } from "../plan/goresMap.ts";
-import { clockworkOf } from "../core/clockwork.ts";
-import type { MapSolution, SoloLadderState, SolvedSection, SolverEvent, SolverOpts, SourceKind } from "../plan/goresMap.ts";
+import { PHYSICS_VERSION, SHOTS_VERSION, SOLUTION_VERSION, courseRecipe, raceCourseHash, shotsRefusal } from "../plan/goresMap.ts";
+import { clockDependent, clockworkOf } from "../core/clockwork.ts";
+import type { CourseRecipe, MapSolution, SoloLadderState, SolvedSection, SolverEvent, SolverOpts, SourceKind } from "../plan/goresMap.ts";
 import { SOLO_LADDER } from "../plan/soloAuto.ts";
 import type { RaceCourse } from "../plan/raceCourse.ts";
 import { POLISH_PASSES } from "../plan/goresMap.ts";
@@ -51,6 +51,12 @@ export type GoresInit = {
 
   ladder?: true;
 
+  tour?: true;
+
+  start?: true;
+
+  recipe?: { flags: CourseRecipe; whole: boolean };
+
   resume: MapSolution | null;
   solverOpts: Partial<SolverOpts>;
   flags: SharedArrayBuffer;
@@ -58,13 +64,19 @@ export type GoresInit = {
   polish?: boolean;
 
   polishResume?: { pass: number; sol: MapSolution } | null;
+
+  clock?: { base: number };
+
+  clockEvery?: true;
 };
 
 export type FromGores =
   | Exclude<SolverEvent, { t: "progress" } | { t: "polish" }>
   | (Extract<SolverEvent, { t: "progress" }> & CourseReach & { ladder?: SoloLadderState })
   | (Extract<SolverEvent, { t: "polish" }> & CourseReach)
-  | { t: "sections"; idx: number; secs: SolvedSection[] };
+  | { t: "sections"; idx: number; secs: SolvedSection[] }
+
+  | { t: "course"; course: RaceCourse; said: string; secs: SolvedSection[] };
 
 export type CourseReach = { reach?: number; pathEnd?: number };
 
@@ -181,12 +193,12 @@ function ladderOk(x: unknown): boolean {
   if (typeof x !== "object" || x === null) return false;
   const o = x as Record<string, unknown>;
   const names = (v: unknown): boolean => isArr(v) && v.every((n) => typeof n === "string" && RUNG_NAMES.has(n));
-  return typeof o.rung === "string" && RUNG_NAMES.has(o.rung) && isNum(o.at) && Number.isInteger(o.at) && o.at >= -1 && names(o.tried) && names(o.passed) && typeof o.armed === "boolean" && (o.stood === undefined || isNum(o.stood));
+  return typeof o.rung === "string" && RUNG_NAMES.has(o.rung) && isNum(o.at) && Number.isInteger(o.at) && o.at >= -1 && names(o.tried) && names(o.passed) && typeof o.armed === "boolean" && (o.stood === undefined || isNum(o.stood)) && (o.wallSpent === undefined || (isNum(o.wallSpent) && o.wallSpent >= 0));
 }
 
 function ladderWords(l: SoloLadderState | null): string {
   if (l === null || (l.rung === SOLO_LADDER[0].name && l.tried.length === 0)) return "";
-  return `${l.rung}|${l.at}|${l.tried.join(",")}|${l.passed.join(",")}|${l.armed}|${l.stood ?? ""}`;
+  return `${l.rung}|${l.at}|${l.tried.join(",")}|${l.passed.join(",")}|${l.armed}|${l.stood ?? ""}|${l.wallSpent ?? ""}`;
 }
 
 function checkMessage(m: unknown): string | null {
@@ -203,6 +215,11 @@ function checkMessage(m: unknown): string | null {
       return validSolution(o.sol) ? null : "bad solution";
     case "failed":
       return typeof o.why === "string" && (o.lost === undefined || o.lost === true) ? null : "bad failure";
+    case "course": {
+      const c = (o.course as { course?: { path?: unknown; width?: unknown; height?: unknown }; kinds?: unknown } | undefined) ?? {};
+      const secsOk = isArr(o.secs) && o.secs.every((x, i) => validSection(x) && x.idx === i);
+      return typeof o.said === "string" && isArr(c.course?.path) && c.course.path.length > 0 && isIdx(c.course.width) && isIdx(c.course.height) && c.kinds instanceof Uint8Array && secsOk ? null : "bad course";
+    }
     case "polishSection":
       return isIdx(o.pass) && isIdx(o.idx) && validSection(o.sec) && o.sec.idx === o.idx ? null : "bad polish section";
     case "polish":
@@ -238,7 +255,11 @@ export class GoresSolveHost {
 
   private forCourseHash: string | undefined = undefined;
 
+  private forRecipe: Pick<MapSolution, "recipe" | "touch"> = {};
+
   private forClockBase: number | undefined = undefined;
+
+  private forClockOut: boolean | undefined = undefined;
   private base: MapSolution | null = null;
   private opts: Partial<SolverOpts> = {};
   private prefix: SolvedSection[] = [];
@@ -247,6 +268,10 @@ export class GoresSolveHost {
   private partial: MapSolution | null = null;
   private polishNews: { pass: number; of: number; done: number; total: number } | null = null;
   private improved: { sol: MapSolution; faster: boolean } | null = null;
+
+  private courseNews: { course: RaceCourse; said: string } | null = null;
+  private courseOn: { course: RaceCourse; said: string } | null = null;
+  private tourOn = false;
 
   private polishPrefix: { pass: number; sections: SolvedSection[] } | null = null;
   private polishSol: MapSolution | null = null;
@@ -409,7 +434,9 @@ export class GoresSolveHost {
       physicsVersion: PHYSICS_VERSION,
       ...(this.forKind === "race" ? { kind: "race" as const } : {}),
       ...(this.forCourseHash !== undefined ? { courseHash: this.forCourseHash } : {}),
+      ...this.forRecipe,
       ...(this.forClockBase !== undefined ? { clockBase: this.forClockBase } : {}),
+      ...(this.forClockOut !== undefined ? { clockOut: this.forClockOut } : {}),
       key: this.forKey,
       cutEvery: b.cutEvery,
       sections: p.sections.slice(),
@@ -431,6 +458,10 @@ export class GoresSolveHost {
     return this.forKey;
   }
 
+  get clockOut(): boolean | undefined {
+    return this.forClockOut;
+  }
+
   get threadLost(): boolean {
     return this.cur.state === "failed" && this.lostThread;
   }
@@ -444,7 +475,9 @@ export class GoresSolveHost {
         physicsVersion: PHYSICS_VERSION,
         ...(this.forKind === "race" ? { kind: "race" as const } : {}),
         ...(this.forCourseHash !== undefined ? { courseHash: this.forCourseHash } : {}),
+        ...this.forRecipe,
         ...(this.forClockBase !== undefined ? { clockBase: this.forClockBase } : {}),
+        ...(this.forClockOut !== undefined ? { clockOut: this.forClockOut } : {}),
         key: this.forKey,
         cutEvery: b?.cutEvery ?? this.opts.cutEvery?.[0] ?? DEFAULT_CUT,
         sections: this.prefix.slice(),
@@ -474,6 +507,22 @@ export class GoresSolveHost {
     const moved = now !== this.ladderTold;
     this.ladderTold = now;
     return moved;
+  }
+
+  takeCourse(): { course: RaceCourse; said: string } | null {
+    const c = this.courseNews;
+    this.courseNews = null;
+    return c;
+  }
+
+  get courseNow(): { course: RaceCourse; said: string } | null {
+    return this.courseOn;
+  }
+  get touring(): boolean {
+    return this.tourOn;
+  }
+  get courseHash(): string | undefined {
+    return this.forCourseHash;
   }
 
   takeImproved(): { sol: MapSolution; faster: boolean } | null {
@@ -512,7 +561,7 @@ export class GoresSolveHost {
     return `${base}; looking for a faster route (pass ${pass} of ${of}${p !== null && p.total > 0 ? `, ${p.done} of ${p.total}` : ""})`;
   }
 
-  start(col: Collision, key: string, resume: MapSolution | null, solverOpts: Partial<SolverOpts> = {}, polishResume: { pass: number; sol: MapSolution } | null = null, extra: { kind?: SourceKind; course?: RaceCourse; courseHash?: string; weapons?: true; ladder?: true } = {}): void {
+  start(col: Collision, key: string, resume: MapSolution | null, solverOpts: Partial<SolverOpts> = {}, polishResume: { pass: number; sol: MapSolution } | null = null, extra: { kind?: SourceKind; course?: RaceCourse; courseHash?: string; weapons?: true; ladder?: true; tour?: true; start?: true; recipe?: { flags: CourseRecipe; whole: boolean }; clock?: true; clockEvery?: true; clockBase?: number } = {}): void {
     const kind = extra.kind ?? "gores";
     if (this.worker !== null && this.forKey === key) return;
 
@@ -543,7 +592,10 @@ export class GoresSolveHost {
     this.forKey = key;
     this.forKind = kind;
     this.forCourseHash = kind === "race" ? (extra.course !== undefined ? raceCourseHash(extra.course.course) : undefined) : extra.courseHash;
-    this.forClockBase = clockworkOf(col)?.base;
+    this.forRecipe = kind === "race" && extra.course !== undefined ? courseRecipe(extra.course.course) : {};
+
+    this.forClockBase = extra.clock === true && extra.clockBase !== undefined && clockworkOf(col) !== null ? extra.clockBase : clockworkOf(col)?.base;
+    this.forClockOut = clockDependent(col) ? extra.clock !== true : undefined;
     this.lostThread = false;
     this.base = resume;
     this.opts = solverOpts;
@@ -571,6 +623,9 @@ export class GoresSolveHost {
     this.secPos = 0;
     this.gains.reset();
     this.ladderOn = kind === "race" && extra.ladder === true;
+    this.tourOn = this.ladderOn && extra.tour === true;
+    this.courseNews = null;
+    this.courseOn = null;
 
     this.ladder = this.ladderOn && resume !== null && resume.ladder !== undefined && ladderOk(resume.ladder) ? resume.ladder : null;
     this.ladderTold = ladderWords(this.ladder);
@@ -588,7 +643,7 @@ export class GoresSolveHost {
       flags[FLAG_PAUSE] = this.paused ? 1 : 0;
       flags[FLAG_DUTY] = this.duty;
       this.flags = flags;
-      worker = this.makeWorker({ key, kind, ...(kind === "race" && extra.course !== undefined ? { course: extra.course } : {}), ...(kind === "race" && extra.weapons === true ? { weapons: true as const } : {}), ...(this.ladderOn ? { ladder: true as const } : {}), snapshot: col.snapshot(), resume, solverOpts, flags: buffer, polish: this.polishOn, polishResume: goOn });
+      worker = this.makeWorker({ key, kind, ...(kind === "race" && extra.course !== undefined ? { course: extra.course } : {}), ...(kind === "race" && extra.weapons === true ? { weapons: true as const } : {}), ...(this.ladderOn ? { ladder: true as const } : {}), ...(this.tourOn ? { tour: true as const } : {}), ...(this.ladderOn && extra.start === true ? { start: true as const } : {}), ...(this.ladderOn && extra.course === undefined && extra.recipe !== undefined ? { recipe: extra.recipe } : {}), ...(extra.clock === true && this.forClockBase !== undefined ? { clock: { base: this.forClockBase }, ...(extra.clockEvery === true ? { clockEvery: true as const } : {}) } : {}), snapshot: col.snapshot(), resume, solverOpts, flags: buffer, polish: this.polishOn, polishResume: goOn });
     } catch (err) {
       this.flags = null;
       this.lost(err instanceof Error ? err.message : String(err));
@@ -679,6 +734,33 @@ export class GoresSolveHost {
         }
         const total = Math.max(this.cur.total, this.prefix.length);
         this.set({ done: this.prefix.length, total, bestTicks: sumTicks(this.prefix), text: `solved ${this.prefix.length} of ${total} sections` });
+        return;
+      }
+      case "course": {
+
+        if (!this.tourOn) {
+          this.end(worker);
+          this.lost("the thread changed its course unasked");
+          return;
+        }
+        if (this.whole !== null) return;
+
+        this.forCourseHash = raceCourseHash(m.course.course);
+        this.forRecipe = courseRecipe(m.course.course);
+        this.prefix = m.secs.slice();
+        this.freshFrom = 0;
+        this.partial = null;
+        this.pathEnd = 0;
+        this.reach = -1;
+        this.reachSaid = false;
+        this.secPos = 0;
+        this.ladder = null;
+        this.bestDone = this.prefix.length;
+        this.gainAt = this.now();
+        this.courseNews = { course: m.course, said: m.said };
+        this.courseOn = this.courseNews;
+        this.note = m.said;
+        this.set({ done: this.prefix.length, total: Math.max(this.cur.total, this.prefix.length), bestTicks: sumTicks(this.prefix), text: "solving: on another course of the map" });
         return;
       }
       case "done": {
@@ -805,7 +887,9 @@ export class GoresSolveHost {
     this.forKey = "";
     this.forKind = "gores";
     this.forCourseHash = undefined;
+    this.forRecipe = {};
     this.forClockBase = undefined;
+    this.forClockOut = undefined;
     this.lostThread = false;
     this.base = null;
     this.opts = {};
@@ -815,6 +899,9 @@ export class GoresSolveHost {
     this.partial = null;
     this.polishNews = null;
     this.improved = null;
+    this.courseNews = null;
+    this.courseOn = null;
+    this.tourOn = false;
     this.polishPrefix = null;
     this.polishSol = null;
     this.polishNote = "";

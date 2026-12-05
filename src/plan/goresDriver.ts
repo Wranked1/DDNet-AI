@@ -6,7 +6,9 @@ import type { CharacterCore } from "../core/characterCore.ts";
 import { PHYSICAL_SIZE } from "../core/tuning.ts";
 import type { PlayerInput, TeeState } from "../core/types.ts";
 import { emptyInput, simFlagsOf, wireAngleRad } from "../core/types.ts";
-import { FLAT_FREEZE_LEFT, FLAT_WEAPON, FLAT_HOOK_STATE, FLAT_HOOK_X, FLAT_HOOK_Y, FLAT_LEFT_WALL, FLAT_POS_X, FLAT_POS_Y, FLAT_TELE_CHECKPOINT, FLAT_VEL_X, FLAT_VEL_Y, SimWorld, flatStrideOf } from "../core/world.ts";
+import { FLAT_FREEZE_LEFT, FLAT_WEAPON, FLAT_HOOK_STATE, FLAT_HOOK_X, FLAT_HOOK_Y, FLAT_LEFT_WALL, FLAT_POS_X, FLAT_POS_Y, FLAT_TELE_CHECKPOINT, FLAT_TICK, FLAT_VEL_X, FLAT_VEL_Y, PLASMA_SLOT_CODE, PLASMA_SLOT_FIELDS, SimWorld, clockFlatSpansOf, clockUsedOf, draggerCountOf, draggerFlatOffsetOf, flatStrideOf, gunCountOf, plasmaFlatOffsetOf, plasmaSlotsOf } from "../core/world.ts";
+import { MAX_CLOCK_BASE, clockDependent, clockworkOf, setClockBase } from "../core/clockwork.ts";
+import { LIVE_CLOCK_EVERY_MAX_ROLL, LIVE_CLOCK_MAX_WAIT, clockAlike, clockEveryOk, clockPeriodOf, nextAlike, noAlikeWhy, quietVerdict, quietWindows, runBase } from "../core/liveClock.ts";
 import type { ShotsState } from "../core/world.ts";
 import { KILL_COOLDOWN_TICKS } from "../bot/killFallback.ts";
 import { RACE_FREEZE_OK_TICKS, freezeOkFor } from "./goresJudge.ts";
@@ -17,7 +19,7 @@ import type { RacePhase, RaceStep } from "./race.ts";
 import { LOBBY_EXIT_REACH_TILES } from "./goresCourse.ts";
 import type { Section } from "./goresCourse.ts";
 import { countFire } from "./duoReplay.ts";
-import { joined, stitch } from "./goresMap.ts";
+import { clockOutMismatch, joined, stitch } from "./goresMap.ts";
 import type { CourseSource, MapSolution, Stitched } from "./goresMap.ts";
 import { spawnTiles } from "./route.ts";
 
@@ -40,6 +42,10 @@ const MAX_START_FAILS_MIN = 3;
 const MAX_START_FAILS_CAP = 8;
 
 const PREFIX_END_TICKS = 3;
+
+const EVERY_FAILS = 2;
+
+const EVERY_END_TICKS = 4;
 const PREFIX_REASK_TICKS = 100;
 
 const MIN_REJOIN_WINDOW_TICKS = 3;
@@ -155,7 +161,13 @@ export type GoresDriverOpts = {
 
   killAgain: boolean;
 
+  clockMarkOnly: boolean;
+
   now?: () => number;
+
+  liveClock?: boolean;
+
+  clockEvery?: boolean;
 };
 
 export const RACE_FROZEN_KILL_MARGIN_TICKS = 40;
@@ -196,6 +208,7 @@ export const GORES_DRIVER_DEFAULTS: GoresDriverOpts = {
   ownFreeze: false,
   startSeen: false,
   killAgain: false,
+  clockMarkOnly: false,
 };
 
 export const SOLO_KILL_COOLDOWN_TICKS = 75;
@@ -211,6 +224,7 @@ export const SOLO_RACE_DRIVER_OPTS: Partial<GoresDriverOpts> = {
   ownFreeze: true,
   startSeen: true,
   killAgain: true,
+  clockMarkOnly: true,
   killCooldownTicks: SOLO_KILL_COOLDOWN_TICKS,
 };
 
@@ -260,12 +274,14 @@ function routeOf(inputs: PlayerInput[], states: Float64Array, stride: number): R
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
+const LOCKED_RESPAWNS = 2;
+
 const tapeHasFire = (tape: Stitched): boolean => tape.inputs.some((i) => i.fire !== 0 || i.wantedWeapon !== 0);
 
-function meetMask(col: Collision, tape: Stitched, S: number): Uint8Array {
+function meetMask(col: Collision, tape: Stitched, S: number, live: boolean): Uint8Array {
   const n = tape.inputs.length;
   const mask = new Uint8Array(n + 1);
-  const w = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true });
+  const w = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true, liveClock: live });
   w.addTee(0, { x: 0, y: 0 });
   w.loadFlat(0, tape.states, 0, S);
   w.clearEntities();
@@ -467,6 +483,35 @@ export class GoresDriver {
   private shadowShots: (ShotsState | null)[] = [];
   private readonly notes: string[] = [];
 
+  private readonly locked: boolean;
+
+  private t0 = -1;
+
+  private runByEvery = false;
+  private everyFails = 0;
+  private everyOff = false;
+  private clockWaitSaid = false;
+  private clockStandSaid = false;
+  private lagAsked = false;
+
+  private carrySince = -1;
+  private carrySaid = false;
+
+  private lockedRespawn = false;
+  private lockedRespawnTried = false;
+  private lockedRespawns = 0;
+
+  private clockStuckWhy: string | null = null;
+  private clockStuckOrigin = -1;
+  private clockStuckQuiet = false;
+
+  private tapeDraggers: ReadonlySet<number> = new Set();
+  private tapeGuns: ReadonlySet<number> = new Set();
+  private foreign = false;
+  private foreignSaid = false;
+
+  private strangers = false;
+
   constructor(col: Collision, source: CourseSource, opts: Partial<GoresDriverOpts> = {}) {
 
     if (!float32) throw new Error("the gores driver needs the float physics: setFloat32(true) (core/float.ts)");
@@ -488,10 +533,75 @@ export class GoresDriver {
     this.now = opts.now ?? (() => performance.now());
     this.startLines = raceLines(col).start.length;
 
-    this.roll = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true });
+    this.roll = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true, liveClock: this.o.liveClock === true });
     this.roll.addTee(0, { x: 0, y: 0 });
-    this.predSim = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true });
+    this.predSim = new SimWorld(col, { respawnDelayTicks: 1_000_000, pickups: true, liveClock: this.o.liveClock === true });
     this.predSim.addTee(0, { x: 0, y: 0 });
+    this.locked = this.o.liveClock === true && clockDependent(col);
+  }
+
+  private clockOrigin(): number {
+    const tape = this.tape as Stitched;
+    return (this.sol?.clockBase ?? 0) + tape.states[FLAT_TICK];
+  }
+
+  private every(land?: number): number | undefined {
+    if (this.o.clockEvery !== true || this.everyOff || this.tape === null) return undefined;
+    if (land !== undefined && land - this.tape.states[FLAT_TICK] > MAX_CLOCK_BASE) return undefined;
+    const every = this.sol?.clockEvery;
+    return clockEveryOk(this.col, every, this.clockOrigin()) ? every : undefined;
+  }
+
+  get startTick(): number {
+    return this.t0;
+  }
+
+  get clockLocked(): boolean {
+    return this.locked;
+  }
+
+  get clockEveryTicks(): number | undefined {
+    return this.locked ? this.every() : undefined;
+  }
+
+  get clockOriginTick(): number {
+    if (this.clockStuckWhy !== null) return this.clockStuckOrigin;
+    return this.tape === null ? -1 : this.clockOrigin();
+  }
+
+  get clockStuck(): string | null {
+    return this.clockStuckWhy;
+  }
+  get clockStuckNotQuiet(): boolean {
+    return this.clockStuckWhy !== null && this.clockStuckQuiet;
+  }
+
+  get meetsTeamPick(): boolean {
+    return this.tapeDraggers.size > 0 || this.tapeGuns.size > 0;
+  }
+
+  private stuck(why: string, origin: number, quiet = false): void {
+    if (this.clockStuckWhy !== null) return;
+    this.clockStuckWhy = why;
+    this.clockStuckOrigin = origin;
+    this.clockStuckQuiet = quiet;
+    this.note(`the route is not played on this server's clock: ${why}`);
+  }
+
+  foreignBeams(draggers: readonly number[], guns: readonly number[] = []): void {
+    if (!this.locked || this.t0 < 0 || this.foreign) return;
+    const j = draggers.find((d) => this.tapeDraggers.has(d));
+    const g = guns.find((d) => this.tapeGuns.has(d));
+    if (j === undefined && g === undefined) return;
+    this.foreign = true;
+    if (!this.foreignSaid) {
+      this.foreignSaid = true;
+      this.note(j !== undefined ? `dragger ${j}, one the route is pulled by, has its beam on another tee: the run is off its tape` : `turret ${g}, one the route meets, fired at another tee of the team: the run is off its tape`);
+    }
+  }
+
+  strangersMayPick(on: boolean): void {
+    this.strangers = on;
   }
 
   get phase(): RacePhase {
@@ -568,6 +678,7 @@ export class GoresDriver {
     if (this.o.lineWait && (sol === null || (this.tape === null && sol.solvedPrefix === 0))) return `gores${at}: searching for the route, none of it found yet: ${line()}`;
     if (sol === null) return "gores: the map is being solved, standing";
     const solved = `solved ${sol.solvedPrefix} of ${sol.total} sections`;
+    if (this.clockStuckWhy !== null) return `gores: ${solved}, not played on this server's clock (${this.clockStuckWhy}), standing`;
     if (this.tape === null) return `gores${this.o.lineWait ? at : ""}: ${solved}, but the solution could not be played, ${this.o.lineWait ? line() : "standing"}`;
     if (this.gaveUpValue) return `${this.startFailRun >= this.startFailsMax ? `gores${at}: giving up after ${this.startFailRun} lives that did not reach the route's start` : `gores${at}: giving up after the same section failed ${this.sectionFailRun} runs in a row`}, ${this.o.lineWait ? line() : "standing"}`;
     const stop = this.clipped ? this.cutNote() : "";
@@ -637,6 +748,16 @@ export class GoresDriver {
     this.endSince = -1;
     this.play = this.storedPlay;
     this.aligned = false;
+    this.t0 = -1;
+    this.clockWaitSaid = false;
+    this.clockStandSaid = false;
+    this.lagAsked = false;
+    this.carrySince = -1;
+    this.carrySaid = false;
+    this.lockedRespawn = false;
+    this.lockedRespawnTried = false;
+    this.foreign = false;
+    this.foreignSaid = false;
     this.walker = null;
     this.approachJob = null;
     this.lineWalker = null;
@@ -694,7 +815,7 @@ export class GoresDriver {
     if (sol === null) return;
     let tape: Stitched;
     try {
-      tape = stitch(this.col, sol);
+      tape = stitch(this.col, sol, undefined, this.o.liveClock === true);
     } catch (e) {
       this.note(`the solution does not stitch: ${messageOf(e)}`);
       return;
@@ -721,11 +842,18 @@ export class GoresDriver {
     this.storedGrabs = null;
     this.tapeEnd = 0;
     this.clipped = false;
+    this.clockStuckWhy = null;
+    this.tapeDraggers = new Set();
+    this.tapeGuns = new Set();
+    this.lockedRespawns = 0;
+    this.runByEvery = false;
+    this.everyFails = 0;
+    this.everyOff = false;
     this.dropRun();
   }
 
   private installTape(sol: MapSolution, tape: Stitched): void {
-    const bad = tapeProblem(sol, tape, this.S);
+    const bad = this.clockOutRefusal(sol) ?? tapeProblem(sol, tape, this.S);
     if (bad !== null) {
       this.note(`the solution is not played: ${bad}`);
       this.tape = null;
@@ -748,17 +876,117 @@ export class GoresDriver {
     this.sol = sol;
     this.tape = tape;
     this.tapeFire = tapeHasFire(tape);
-    this.tapeMask = this.tapeFire ? meetMask(this.col, tape, this.S) : null;
+    this.tapeMask = this.tapeFire ? meetMask(this.col, tape, this.S, this.o.liveClock === true) : null;
     this.tapeEnd = end;
     this.clipped = end < tape.states.length / this.S - 1;
     this.tapeRests = this.restsAt(tape.states);
+    if (this.locked) {
+
+      this.clockStuckWhy = null;
+      const why = this.quietStart(tape.states, (sol.clockBase ?? 0));
+      if (why !== null) {
+        this.note(`the solution is not played: ${why}`);
+        this.stuck(why, (sol.clockBase ?? 0) + tape.states[FLAT_TICK], true);
+        this.tape = null;
+        this.storedGrabs = null;
+        return;
+      }
+      const used = clockUsedOf(this.col, tape.states, this.S);
+      this.tapeDraggers = used.draggers;
+      this.tapeGuns = used.guns;
+      this.everyCheck(sol, tape);
+      const p = clockPeriodOf(this.col);
+      this.note(`the route plays on the server's clock (${p.kind === "periodic" ? `every ${p.period} ticks alike: ${p.what}` : p.kind === "exact" ? (p.never === true ? `on no server tick: ${p.why}` : `only from server tick ${(sol.clockBase ?? 0) + tape.states[FLAT_TICK]}: ${p.why}`) : p.kind}): each run begins on a tick alike its origin`);
+    }
     this.storedGrabs = this.o.aimThrows ? grabPoints(routeOf(tape.inputs, tape.states, this.S)) : null;
+  }
+
+  private clockOutRefusal(sol: MapSolution): string | null {
+    const why = clockOutMismatch(sol, this.col, this.locked);
+    if (why !== null) return why;
+    if (this.locked && this.o.clockMarkOnly && sol.clockOut !== false) return "a route that does not say it was searched on the clock (the solo race's search without the live clock leaves the clockwork out), and a run on the live clock plays only one that does";
+    return null;
+  }
+
+  private everyCheck(sol: MapSolution, tape: Stitched): void {
+    if (this.o.clockEvery !== true) return;
+    const base = sol.clockBase ?? 0;
+    const every = sol.clockEvery;
+    if (!clockEveryOk(this.col, every, base + tape.states[FLAT_TICK])) return;
+    const p = clockPeriodOf(this.col);
+    const why = p.kind === "periodic" && p.period > LIVE_CLOCK_EVERY_MAX_ROLL ? `the clockwork's period of ${p.period} ticks is too long to roll the start over (${LIVE_CLOCK_EVERY_MAX_ROLL} at most)` : this.quietStart(tape.states, base, every);
+    if (why === null) return;
+    this.everyOff = true;
+    this.note(`the route's own period of ${every} ticks is not taken, its runs begin by the clockwork's period: ${why}`);
+  }
+
+  private quietStart(states: Float64Array, base: number, every?: number): string | null {
+    if (!this.tapeRests) return "the route does not begin with the tee lying still, and on a map whose lasers, bullets, draggers, turrets or moving pickups run on the server's clock its first tick is waited for there";
+    if (clockworkOf(this.col) === null) return null;
+
+    return quietVerdict(this.col, base, states.subarray(0, this.S), () => this.quietRoll(states, base, every), every);
+  }
+
+  private quietRoll(states: Float64Array, base: number, every?: number): string | null {
+    const clock = clockworkOf(this.col);
+    if (clock === null) return null;
+    const keep = clock.base;
+
+    const spans = clockFlatSpansOf(this.col);
+    const buf = new Float64Array(this.S);
+    const roll = this.roll;
+    try {
+      for (const w of quietWindows(this.col, base, every)) {
+        setClockBase(this.col, w.base);
+        roll.clockBase = null;
+        this.load(roll, states, 0);
+        for (let k = 0; k < w.ticks; k++) {
+          roll.setInput(0, this.idle);
+          roll.step();
+          const core = roll.coreOf(0) as CharacterCore;
+
+          if (!roll.isAlive(0) || roll.freezeTicksOf(0) > 0 || core.pos.x !== states[FLAT_POS_X] || core.pos.y !== states[FLAT_POS_Y] || core.vel.x !== states[FLAT_VEL_X] || core.vel.y !== 0) return `the route's first state is not quiet: lying there with nothing pressed the tee does not stay as it is (base ${w.base}, tick ${k + 1})`;
+          if (spans.length > 0) {
+            roll.saveFlat(0, buf, 0, this.S);
+            for (const [a, b] of spans) for (let j = a; j < b; j++) if (buf[j] !== 0) return `a dragger or a plasma turret reaches the route's first state (base ${w.base}, tick ${k + 1})`;
+          }
+        }
+      }
+    } finally {
+      setClockBase(this.col, keep);
+      roll.clockBase = null;
+    }
+    return null;
+  }
+
+  private clockCarried(pred: Float64Array, self: TeeState): string | null {
+    const s = (this.tape as Stitched).states;
+    const dg = draggerFlatOffsetOf(this.col);
+    if (dg >= 0) {
+      for (let j = 0; j < draggerCountOf(this.col); j++) {
+        const a = pred[dg + j];
+        const b = s[dg + j];
+        if ((a >= 2) !== (b >= 2)) return `${a >= 2 ? "a" : "no"} beam of dragger ${j}`;
+        if (a % 2 !== b % 2) return `${a % 2 === 1 ? "a" : "no"} pick of dragger ${j}`;
+        if (b < 2 && (self.dragFor?.[j] ?? -1) >= 0) return `a beam of dragger ${j} (the snapshot's)`;
+      }
+    }
+    const pg = plasmaFlatOffsetOf(this.col);
+    if (pg >= 0) {
+      const span = clockFlatSpansOf(this.col).find(([a]) => a === pg) as [number, number];
+      const guns = gunCountOf(this.col);
+      for (let j = span[0]; j < span[1]; j++) if (pred[j] !== s[j]) return j - pg < guns ? `another clock of plasma turret ${j - pg}` : "another plasma bullet in flight";
+      let tapeShots = 0;
+      for (let k = 0; k < plasmaSlotsOf(this.col); k++) if (s[pg + guns + PLASMA_SLOT_FIELDS * k + PLASMA_SLOT_CODE] >= 1) tapeShots++;
+      if ((self.plasmaFor?.shots.length ?? 0) > tapeShots) return "a plasma bullet in flight (the snapshot's)";
+    }
+    return null;
   }
 
   extend(sol: MapSolution): void {
     let tape: Stitched;
     try {
-      tape = stitch(this.col, sol);
+      tape = stitch(this.col, sol, undefined, this.o.liveClock === true);
     } catch (e) {
       this.note(`the longer solution does not stitch, keeping the old one: ${messageOf(e)}`);
       return;
@@ -771,7 +999,7 @@ export class GoresDriver {
   }
 
   private extendWith(sol: MapSolution, tape: Stitched): void {
-    const bad = tapeProblem(sol, tape, this.S);
+    const bad = this.clockOutRefusal(sol) ?? tapeProblem(sol, tape, this.S);
     if (bad !== null || playableEnd(sol, tape, this.S) < 1) {
       this.note(`the longer solution is not played, keeping the old one: ${bad ?? "its first section has no ticks before a seam that does not join"}`);
       return;
@@ -789,10 +1017,25 @@ export class GoresDriver {
     const newN = tape.states.length / this.S;
     const oldEnd = this.tapeEnd;
 
+    const oldEvery = this.sol?.clockEvery;
+    const clockMoved = this.locked && (!clockAlike(this.col, this.clockOrigin(), (sol.clockBase ?? 0) + tape.states[FLAT_TICK]) || sol.clockEvery !== oldEvery);
     let same = 0;
     const lim = Math.min(oldN, newN);
-    while (same < lim && sameState(old.states, tape.states, same, this.S)) same++;
+    while (!clockMoved && same < lim && sameState(old.states, tape.states, same, this.S)) same++;
     const changed = same < oldN;
+
+    if (this.locked && same === 0) {
+      const was = this.tapeRests;
+      this.tapeRests = this.restsAt(tape.states);
+      const why = this.quietStart(tape.states, sol.clockBase ?? 0);
+      this.tapeRests = was;
+      if (why !== null) {
+        this.note(`the longer solution is not played, keeping the old one: ${why}`);
+        return;
+      }
+
+      this.clockStuckWhy = null;
+    }
     const failedStart = this.lastFailedSection < 0 ? -1 : this.lastFailedSection === 0 ? 0 : (old.gateAt[this.lastFailedSection - 1] ?? 0);
     const reach = this.tapeAt < 0 ? -1 : Math.max(this.storedIndexOf(this.tapeAt), this.play.head === null ? 0 : this.play.storedFrom);
 
@@ -800,8 +1043,16 @@ export class GoresDriver {
     const keep = this.tapeAt >= 0 && (!changed || reach + this.o.horizon < same);
     this.sol = sol;
     this.tape = tape;
+
+    if (this.locked) {
+      const used = clockUsedOf(this.col, tape.states, this.S);
+      this.tapeDraggers = used.draggers;
+      this.tapeGuns = used.guns;
+
+      if (same === 0 || sol.clockEvery !== oldEvery) this.everyCheck(sol, tape);
+    }
     this.tapeFire = tapeHasFire(tape);
-    this.tapeMask = this.tapeFire ? meetMask(this.col, tape, this.S) : null;
+    this.tapeMask = this.tapeFire ? meetMask(this.col, tape, this.S, this.o.liveClock === true) : null;
     this.walkPlans.clear();
     this.tapeEnd = playableEnd(sol, tape, this.S);
     this.clipped = this.tapeEnd < newN - 1;
@@ -860,6 +1111,13 @@ export class GoresDriver {
       this.prefixKillAt = -1;
       return;
     }
+
+    if (clockMoved && this.t0 >= 0) {
+      this.note(`the route's clock origin or its own period changed under the run begun on server tick ${this.t0}: that run is not played on`);
+      this.aligned = false;
+      this.t0 = -1;
+      this.runByEvery = false;
+    }
     if (keep) this.note(`the solution grew to ${sol.solvedPrefix} of ${sol.total} sections, the tee was held at the end of the playable route: finding the route again`);
     else if (this.tapeAt >= 0) this.note(`the solution changed under the tee (from tick ${same} on): finding the route again`);
     this.tapeAt = -1;
@@ -879,7 +1137,7 @@ export class GoresDriver {
 
       const keepFire = this.tapeFire && this.tapeLive;
       if ((r.input.fire !== 0 && !keepFire) || (self.hookedPlayer >= 0 && r.input.hook !== 0)) {
-        r = { input: { ...r.input, fire: keepFire ? r.input.fire : 0, hook: self.hookedPlayer >= 0 ? 0 : r.input.hook }, kill: r.kill };
+        r = { ...r, input: { ...r.input, fire: keepFire ? r.input.fire : 0, hook: self.hookedPlayer >= 0 ? 0 : r.input.hook } };
       }
     } catch (e) {
       this.job = null;
@@ -891,7 +1149,7 @@ export class GoresDriver {
     if (self.alive) {
 
       const decided = r.input;
-      if (this.tapeFire) r = { input: this.wire(decided, this.predWeapon), kill: r.kill };
+      if (this.tapeFire) r = { ...r, input: this.wire(decided, this.predWeapon) };
       this.sent.push({ tick, input: r.input });
       while (this.sent.length > 0 && this.sent[0].tick + lag + 4 < tick) this.inputBefore = (this.sent.shift() as { input: PlayerInput }).input;
       if (decided !== this.idle) {
@@ -995,7 +1253,8 @@ export class GoresDriver {
       }
     }
     if (this.o.lineWait && !this.waiting && (this.gaveUpValue || this.tape === null)) return this.toLine(self, tick, lag);
-    if (this.gaveUpValue || this.tape === null || this.waiting) return { input: this.idle, kill: false };
+
+    if (this.gaveUpValue || this.tape === null || this.waiting || this.clockStuckWhy !== null) return { input: this.idle, kill: false };
 
     this.lineWalker = null;
     this.lineJob = null;
@@ -1151,7 +1410,8 @@ export class GoresDriver {
   private control(self: TeeState, tick: number, lag: number): RaceStep {
     const pred = this.predict(self, tick, lag);
     const expected = this.tapeAt;
-    let al = this.align(pred);
+
+    let al = this.locked && this.aligned && this.t0 >= 0 ? this.alignWindow(pred, tick + lag - this.t0, 0) : this.align(pred);
 
     if (!this.aligned) {
 
@@ -1170,8 +1430,97 @@ export class GoresDriver {
         this.progressTick = tick;
         return { input: { ...this.idle, wantedWeapon: this.tape.states[FLAT_WEAPON] + 1 }, kill: false };
       }
-      const input = this.startInput(pred, al, self, tick, lag);
+
+      if (this.runByEvery) {
+        this.runByEvery = false;
+        if (++this.everyFails >= EVERY_FAILS) {
+          this.everyOff = true;
+          this.note(`${this.everyFails} runs in a row begun by the route's own period of ${this.sol?.clockEvery} ticks did not play the route to its end: its runs begin by the clockwork's period from here on`);
+        }
+      }
+
+      const parity = (((tick + lag) % 2) + 2) % 2;
+      const nextRun = this.locked ? (nextAlike(this.col, this.clockOrigin(), tick + lag, parity, this.every(tick + lag)) ?? nextAlike(this.col, this.clockOrigin(), tick + lag, undefined, this.every(tick + lag))) : null;
+      if (nextRun !== null && nextRun - (tick + lag) > LIVE_CLOCK_MAX_WAIT) {
+        if (!this.clockStandSaid) {
+          this.clockStandSaid = true;
+          this.note(`the route plays from server tick ${nextRun} on: standing till ${nextRun - LIVE_CLOCK_MAX_WAIT}, now ${tick + lag}`);
+        }
+        this.progressTick = tick;
+        return { input: this.idle, kill: false };
+      }
+
+      const input = this.lockedRespawn ? this.idle : this.startInput(pred, al, self, tick, lag);
+      if (this.lockedRespawn) {
+        if (tick - this.lastKill >= this.o.killCooldownTicks) {
+          this.lockedRespawn = false;
+          this.lockedRespawns++;
+          this.lastKill = tick;
+          this.killAsked = tick;
+          this.stats.kills++;
+          this.note("/kill: no exact way onto the route's start with its own speed from here, and a clock-locked run begins exactly: a fresh life on the spawn");
+          return { input: this.idle, kill: true };
+        }
+        this.progressTick = tick;
+        return { input: this.idle, kill: false };
+      }
       if (input !== null) return { input, kill: false };
+
+      if (this.locked) {
+        const land = tick + lag;
+        const origin = this.clockOrigin();
+        const every = this.every(land);
+        if (!clockAlike(this.col, origin, land, every)) {
+          const next = nextAlike(this.col, origin, land, ((land % 2) + 2) % 2, every);
+          const other = nextAlike(this.col, origin, land + 1, ((land + 1) % 2 + 2) % 2, every);
+
+          if (next === null && other === null) {
+            this.stuck(`no server tick from ${land} on is alike the route's clock origin ${origin} (${noAlikeWhy(this.col)})`, origin);
+            return { input: this.idle, kill: false };
+          }
+
+          if (next === null && !this.lagAsked && other !== null) {
+            this.lagAsked = true;
+            this.note(`on the route's start: its clock origin ${origin} is of the other parity than the ticks this lead lands on: a tick more of lead`);
+            this.progressTick = tick;
+            return { input: this.idle, kill: false, lagPlus: 1 };
+          }
+          if (!this.clockWaitSaid) {
+            this.clockWaitSaid = true;
+            this.note(next === null ? `on the route's start: no tick of this parity is alike the route's clock origin ${origin} from ${land} on (${clockPeriodOf(this.col).kind}): standing` : `on the route's start: waiting for server tick ${next} (alike the route's clock origin ${origin}), now ${land}`);
+          }
+          this.progressTick = tick;
+          return { input: this.idle, kill: false };
+        }
+
+        const carried = this.clockCarried(pred, self);
+        if (carried !== null) {
+          if (this.carrySince < 0) this.carrySince = tick;
+          if (tick - this.carrySince > LIVE_CLOCK_MAX_WAIT && tick - this.lastKill >= this.o.killCooldownTicks) {
+            this.lastKill = tick;
+            this.killAsked = tick;
+            this.stats.kills++;
+            this.note(`/kill: on the route's start the tee has carried ${carried} for ${tick - this.carrySince} ticks, which the route's first state does not have: a fresh life on the spawn`);
+            return { input: this.idle, kill: true };
+          }
+          if (!this.carrySaid) {
+            this.carrySaid = true;
+            this.note(`on the route's start on server tick ${land}: the tee carries ${carried}, which the route's first state does not have: waiting for the next tick alike the route's clock origin ${origin}`);
+          }
+          this.progressTick = tick;
+          return { input: this.idle, kill: false };
+        }
+
+        this.t0 = land;
+        this.lockedRespawns = 0;
+
+        this.runByEvery = every !== undefined && !clockAlike(this.col, origin, land);
+        setClockBase(this.col, runBase(this.col, this.sol?.clockBase ?? 0, (this.tape as Stitched).states[FLAT_TICK], land, every));
+
+        this.shadowFrom = -1;
+        al = this.alignWindow(pred, 0, 0);
+        this.note(`the run begins: tape tick 0 lands on server tick ${land} (the route's clock origin ${origin}${this.runByEvery ? `, by the route's own period of ${every} ticks` : ""}, the worlds' base ${clockworkOf(this.col)?.base})`);
+      }
       this.aligned = true;
       this.startFailRun = 0;
       this.walker = null;
@@ -1182,6 +1531,47 @@ export class GoresDriver {
     const frozen = pred[FLAT_FREEZE_LEFT] > 0;
     let installed = false;
     let bearing = this.bearingOf(al);
+
+    if (this.locked) {
+
+      if (tick + lag - this.t0 > this.playLength() - 2) return { input: this.idle, kill: false };
+
+      if (this.foreign) bearing = "off";
+      if (bearing === "off") {
+        if (tick - this.lastKill >= this.o.killCooldownTicks) {
+          this.lastKill = tick;
+          this.killAsked = tick;
+          this.stats.kills++;
+
+          const blame = this.foreign ? "; not counted against the route: another tee holds its dragger or turret" : this.strangers ? "; not counted against the route: other players share the bot's team, and one out of view may hold its dragger or turret" : "";
+          if (blame === "") this.recordFailure();
+          this.note(`/kill: off the route at tape tick ${tick + lag - this.t0} (cost ${al.cost === Infinity ? "dies" : al.cost.toFixed(1)}): a clock-locked run is not rejoined${blame}`);
+          return { input: this.idle, kill: true };
+        }
+        this.offCount++;
+        return { input: this.hold(pred, al), kill: false };
+      }
+      this.driftCount = 0;
+      this.offCount = 0;
+      this.noteProgress(al.index, tick);
+
+      if (this.runByEvery && al.index >= this.playLength() - EVERY_END_TICKS) {
+        this.runByEvery = false;
+        this.everyFails = 0;
+      }
+      if (expected >= 0 && al.index !== Math.min(expected, this.playLength() - 2)) this.stats.shifts++;
+      if ((this.clipped || !(this.sol?.complete ?? false)) && al.index >= this.playLength() - PREFIX_END_TICKS) {
+        this.atPrefixEnd = true;
+        this.note(`end of the playable route (${this.sol?.solvedPrefix ?? 0} of ${this.sol?.total ?? 0} sections${this.clipped ? this.cutNote() : ""}): asking for a /kill and ${this.o.loopPrefix ? "playing it again" : "waiting for more"}`);
+        return this.prefixEnd(self, tick, lag);
+      }
+      const input = this.inputAt(al.index, pred[FLAT_POS_X], pred[FLAT_POS_Y], pred[FLAT_VEL_X], pred[FLAT_VEL_Y], emptyInput());
+      this.tapeAt = al.index + 2;
+      this.lastStored = this.storedIndexOf(al.index);
+      this.onTape = bearing === "on";
+      this.tapeLive = true;
+      return { input, kill: false };
+    }
     if (bearing !== "on" && this.o.endHold && this.pastWholeEnd(tick, lag)) {
       const N = this.playLength();
       this.tapeAt = Math.max(this.tapeAt, N - 1);
@@ -1331,8 +1721,11 @@ export class GoresDriver {
 
     const edge = this.tapeFire ? this.fireLanded(tick - 1, lag) : 0;
     const wish = this.tapeFire ? this.wishLanded(tick - 1, lag) : 0;
-    if (this.shadowFrom >= 0 && k >= 1 && k <= this.shadowCount && this.agrees(self, (k - 1) * this.S)) this.load(sim, this.shadow, (k - 1) * this.S, edge, this.shadowShots[k - 1] ?? null, wish);
+
+    const want = this.locked ? tick - (clockworkOf(this.col)?.base ?? 0) : 0;
+    if (this.shadowFrom >= 0 && k >= 1 && k <= this.shadowCount && this.agrees(self, (k - 1) * this.S) && (!this.locked || this.shadow[(k - 1) * this.S + FLAT_TICK] === want)) this.load(sim, this.shadow, (k - 1) * this.S, edge, this.shadowShots[k - 1] ?? null, wish);
     else {
+      if (this.locked) sim.tick = want;
 
       sim.applyTeeState(0, p === null ? { ...self, id: 0 } : { ...self, id: 0, hookedPlayer: simIdOf(self.hookedPlayer, p.id, PARTNER_SIM_ID) });
       if (this.tapeFire) {
@@ -1394,7 +1787,7 @@ export class GoresDriver {
 
     if (this.rollPartner === null) {
 
-      this.rollPartner = new SimWorld(this.col, { respawnDelayTicks: 1_000_000, pickups: true });
+      this.rollPartner = new SimWorld(this.col, { respawnDelayTicks: 1_000_000, pickups: true, liveClock: this.o.liveClock === true });
       this.rollPartner.clockBase = this.predSim.clockBase;
       this.rollPartner.addTee(0, { x: 0, y: 0 });
       this.rollPartner.addTee(PARTNER_SIM_ID, { x: 0, y: 0 });
@@ -1856,6 +2249,12 @@ export class GoresDriver {
       const want = this.startLoose || tape.states[FLAT_VEL_X] === 0 ? null : tape.states[FLAT_VEL_X];
 
       let plan = this.exactWalkCached(pred, x0, y0, want, want === null ? EXACT_MAX_NODES : 2 * EXACT_MAX_NODES);
+
+      if (plan === null && want !== null && this.locked && !this.lockedRespawnTried && this.lockedRespawns < LOCKED_RESPAWNS) {
+        this.lockedRespawnTried = true;
+        this.lockedRespawn = true;
+        return this.idle;
+      }
       if (plan === null && want !== null) {
 
         this.startLoose = true;

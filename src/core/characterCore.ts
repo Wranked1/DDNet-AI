@@ -104,7 +104,7 @@ export function movedVelX(vx: number, vy: number, tuning: TuningParams = TUNING)
   return vx * velocityRamp(Math.hypot(vx, vy) * 50, tuning.velrampStart, tuning.velrampRange, tuning.velrampCurvature);
 }
 
-function velocityRamp32(value: number, start: number, range: number, curvature: number): number {
+export function velocityRamp32(value: number, start: number, range: number, curvature: number): number {
   if (value < start) return 1.0;
   const f = Math.fround;
   return f(1.0 / f(Math.pow(f(curvature), f(f(value - f(start)) / f(range)))));

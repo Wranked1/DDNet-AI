@@ -54,7 +54,7 @@ const MEMORY_VEL_MAX_GAP_TICKS = 4;
 const FIGHT_QUIET_MS = 3000;
 
 export const PLANNER_BOLD = { population: 64, iterations: 3, budgetMs: LIVE_BUDGET_MS } as const;
-import { SimWorld } from "../core/world.ts";
+import { FLAT_TICK, SimWorld } from "../core/world.ts";
 import { Rng } from "../nn/rng.ts";
 import { ACTION_SIZE, decodeAction } from "../env/action.ts";
 import { OBS_SIZE, encodeObs, isGrounded} from "../env/obs.ts";
@@ -110,11 +110,14 @@ import type { PackFetchFn, PackMiss } from "./goresPackFetch.ts";
 import { float32, setFloat32 } from "../core/float.ts";
 import type { GoresSolveStatus } from "./goresThread.ts";
 import { CHAT_NEWS, LOG_NEWS, SolveNewsTimer, chatLineOf, eventLineOf, solveLine } from "./solveProgress.ts";
-import { POLISH_PASSES, clockBaseMismatch, raceCourseHash, rulesRefusal, soloKeyOf, solutionFits, solutionMismatch } from "../plan/goresMap.ts";
-import { clockDependent, clockworkOf, unportedOf } from "../core/clockwork.ts";
-import { dropPolishPartial, dropSolving, loadDuo, loadPolishPartial, loadSolution, savePolishPartial, saveSolution, solutionFileState, solutionWrittenMs, solvingAgeMs, touchSolving } from "./goresStore.ts";
+import { POLISH_PASSES, clockBaseMismatch, clockOutMismatch, raceCourseHash, recipeKey, rulesRefusal, soloKeyOf, solutionFits, solutionMismatch } from "../plan/goresMap.ts";
+import { MAX_CLOCK_BASE, clockDependent, clockworkOf, resetClockBase, setClockBase, setClockworkLive, unportedOf } from "../core/clockwork.ts";
+import { LiveClock, WARM_MS, WARM_STEPS, clockPeriodOf, liveSolveBase, loopsFound } from "../core/liveClock.ts";
+import type { ClockWrong } from "../core/liveClock.ts";
+import { dropPolishPartial, dropSolving, loadDuo, loadPolishPartial, loadSolution, savePolishPartial, saveSolution, solutionFileState, solutionStamp, solutionWrittenMs, solvingAgeMs, touchSolving } from "./goresStore.ts";
 import { SHIPPED_DUO_DIR, duoRouteFor } from "./duoRoutes.ts";
-import { SHIPPED_SOLO_DIR, shippedSoloRoute, soloRouteFor } from "./soloRoutes.ts";
+import { SHIPPED_SOLO_DIR, shippedSoloRoute, soloFileUnfit, soloRecipeOf, soloRouteFor } from "./soloRoutes.ts";
+import type { SoloRecipe } from "./soloRoutes.ts";
 import { LAG_MARGIN_TICKS, Navigator, PATHFIND_DEFAULT, WALK_BRAKE_TICKS, hazardWithinPx, pathfindModeOf, prepareWalks, teleGoals, tileGoal } from "./navigate.ts";
 import { ADAPT_FLOOR, AdaptiveSearch, LagWatch, LOW_CPU, STRONG_WB } from "./cpuLoad.ts";
 import type { LagSummary } from "./cpuLoad.ts";
@@ -337,6 +340,27 @@ const GORES_OFF_ENV = process.env.DDNET_AI_GORES === "0";
 const DDRACE_TEST_ENV = process.env.DDNET_AI_DDRACE === "1";
 
 const SOLO_RACE_ENV = process.env.DDNET_AI_SOLO_RACE === "1";
+
+const LIVE_CLOCK_ENV = process.env.DDNET_AI_LIVE_CLOCK === "1";
+
+const CLOCK_EVERY_ENV = process.env.DDNET_AI_CLOCK_EVERY === "1";
+
+const LIVE_CLOCK_LOG_TICKS = 1500;
+
+const CLOCK_HOLD_REARM_TICKS = 250;
+const CLOCK_HOLD_SHOW_TICKS = 2;
+
+const LIVE_CLOCK_BASES_RAW = (process.env.DDNET_AI_LIVE_CLOCK_BASES ?? "").split(",").map((v) => v.trim()).filter((v) => v !== "");
+
+const liveClockBaseOk = (v: string): boolean => /^[0-9]+$/.test(v) && Number(v) > 0 && Number(v) <= MAX_CLOCK_BASE;
+const LIVE_CLOCK_BASES_ENV = LIVE_CLOCK_BASES_RAW.filter(liveClockBaseOk).map(Number);
+const LIVE_CLOCK_BASES_BAD = LIVE_CLOCK_BASES_RAW.filter((v) => !liveClockBaseOk(v));
+
+const VERSION_DDNET_MULTI_LASER = 16040;
+
+const SOLO_TOUR_ENV = process.env.DDNET_AI_SOLO_TOUR === "1";
+
+const SOLO_START_ENV = process.env.DDNET_AI_SOLO_START === "1";
 
 export const DDRACE_SHOW_OTHERS = "/showothers 2";
 
@@ -587,6 +611,25 @@ function unportedKind(kind: string): string {
   if (kind === "moving pickup") return t("движущиеся предметы");
   if (kind === "weapon tele") return t("телепорты для выстрелов с несколькими выходами (сервер выбирает выход случайно)");
   return kind;
+}
+
+function pickKinds(col: Collision): string {
+  const c = clockworkOf(col);
+  const drag = (c?.draggers.length ?? 0) > 0;
+  const guns = (c?.guns.length ?? 0) > 0;
+  return drag && guns ? t("драггеры и плазменные турели") : guns ? t("плазменные турели") : t("драггеры");
+}
+
+function clockKinds(col: Collision): string[] {
+  const c = clockworkOf(col);
+  if (c === null) return [];
+  const out: string[] = [];
+  if (c.draggers.length > 0) out.push(t("драггеры (выбирают, кого тянуть)"));
+  if (c.guns.length > 0) out.push(t("плазменные турели"));
+  if (c.bullets.length > 0) out.push(t("пули безумных дробовиков"));
+  if (c.lights.some((l) => !l.steady)) out.push(t("лазеры, которые крутятся, растут или ездят"));
+  if (c.pickupSliders.size > 0) out.push(t("ездящие предметы"));
+  return out;
 }
 
 function asDdrace(line: string): string {
@@ -1306,6 +1349,16 @@ export type BotConfig = {
 
   soloRace?: boolean;
 
+  liveClock?: boolean;
+
+  liveClockBases?: number[];
+
+  clockEvery?: boolean;
+
+  soloTour?: boolean;
+
+  soloStart?: boolean;
+
   announce?: boolean;
 
   announceSeen?: boolean;
@@ -1735,6 +1788,30 @@ export class DdnetBot {
 
   private goresCutSaid = -1;
   private goresNoMapSaid = false;
+
+  private liveClock: LiveClock | null = null;
+  private liveClockSaid: string | null = null;
+  private liveClockLogAt = -1;
+  private liveClockBasesSaid = false;
+
+  private readonly liveSkipSaid = new Set<string>();
+
+  private clockTeamSaid: string | null = null;
+  private clockTeamHeldAt = -1;
+
+  private clockHold: { text: string; tick: number } | null = null;
+
+  private soloLoopsCol: Collision | null = null;
+  private loopSlice = { steps: WARM_STEPS, ms: WARM_MS };
+
+  private goresClockHeld = false;
+
+  private clockTeam: DdraceTeam | null = null;
+  private clockTeamMap = "";
+  private pairPickSaid: string | null = null;
+
+  private clockStuckSaid: string | null = null;
+  private clockNoTimingSaid = false;
   private gores: GoresDriver | null = null;
   private goresHost: GoresSolveHost | null = null;
 
@@ -2145,6 +2222,7 @@ export class DdnetBot {
     (client as unknown as { on(e: "teams", fn: (teams: number[]) => void): void }).on("teams", (teams) => {
       this.teamsState = teams;
       this.team?.setTeams(teams);
+      this.clockTeam?.setTeams(teams);
       this.teamLeave?.setTeams(teams);
     });
     client.on("map_change", (change) => this.onMapChange(change));
@@ -2406,7 +2484,7 @@ export class DdnetBot {
       name: this.cfg.name,
       targetName: this.targetId >= 0 ? this.nameOfLive(this.targetId) : null,
       targetDist: self && target ? Math.round(vdistance(self.pos, target.pos)) : null,
-      walk: this.goresOn && this.ddraceHolding() !== null && this.nav === null ? this.ddraceHolding() : this.goresOn && this.goresWaiting() && this.nav === null ? this.styled(t("горес: жду, пока второй бот уйдёт со старта")) : this.raceOn && this.race !== null && this.nav === null ? this.race.doing(self ?? null) : this.goresOn && this.duo !== null && this.nav === null ? this.styled(this.duo.doing(self ?? null)) : this.goresOn && this.gores !== null && this.nav === null ? this.goresWalk(this.gores, self ?? null) : this.nav === null ? null : this.follow !== null && this.follow.waiting ? `goto ${this.follow.name.slice(0, 12)} …` : this.nav.brief(self ?? null, this.follow?.name.slice(0, 12)),
+      walk: this.goresOn && this.ddraceHolding() !== null && this.nav === null ? this.ddraceHolding() : this.nav === null && this.clockHoldNow() !== null ? this.clockHoldNow() : this.goresOn && this.goresWaiting() && this.nav === null ? this.styled(t("горес: жду, пока второй бот уйдёт со старта")) : this.raceOn && this.race !== null && this.nav === null ? this.race.doing(self ?? null) : this.goresOn && this.duo !== null && this.nav === null ? this.styled(this.duo.doing(self ?? null)) : this.goresOn && this.gores !== null && this.nav === null ? this.goresWalk(this.gores, self ?? null) : this.nav === null ? null : this.follow !== null && this.follow.waiting ? `goto ${this.follow.name.slice(0, 12)} …` : this.nav.brief(self ?? null, this.follow?.name.slice(0, 12)),
       offlineReason: this.phase === "online" ? "" : this.lastDisconnect,
       noReconnect: this.noReconnect,
       pcCheck: { ranHere: this.pcCheck.ranHere, fakeFiles: [...this.pcCheck.fakeFiles] },
@@ -3771,7 +3849,7 @@ export class DdnetBot {
 
   private goresMapHint(col: Collision): boolean {
 
-    if (clockworkRefusal(col) !== null) return false;
+    if (this.clockRefusal(col, false) !== null) return false;
     if (this.goresSrc !== null && this.goresSrc.col === col) return this.goresSrc.source !== null;
     const h = this.goresHint;
     if (h !== null && h.col === col) return h.has === true;
@@ -3867,23 +3945,51 @@ export class DdnetBot {
     return this.soloTeamWhy.why;
   }
 
-  private soloClockSaid: Collision | null = null;
+  private soloClockSaid: { col: Collision; live: boolean } | null = null;
   private soloClockNote(col: Collision): void {
-    if (this.soloClockSaid === col || clockworkRefusal(col) === null) return;
-    this.soloClockSaid = col;
+    const live = this.clockRunLive(col);
+    if ((this.soloClockSaid?.col === col && this.soloClockSaid.live === live) || clockworkRefusal(col) === null) return;
+    this.soloClockSaid = { col, live };
     const unported = unportedOf(col);
-    const c = clockworkOf(col);
-    const what =
-      unported.size > 0
-        ? t("ddrace: на карте есть {what}: их нет в симуляторе, бот ищет маршрут без них, и там, где они мешают, бег может сорваться", { what: [...unported.keys()].map(unportedKind).join(", ") })
-        : (c?.draggers.length ?? 0) > 0
-          ? t("ddrace: драггеры этой карты выбирают, кого тянуть, по часам сервера: бот ищет маршрут, но у них бег может сорваться")
-          : (c?.guns.length ?? 0) > 0
-            ? t("ddrace: плазменные турели этой карты стреляют по часам сервера: бот ищет маршрут, но у них бег может сорваться")
-            : (c?.bullets.length ?? 0) === 0 && (c?.lights.every((l) => l.steady) ?? true)
-              ? t("ddrace: предметы этой карты ездят по часам сервера: бот ищет маршрут, но там бег может сорваться")
-              : t("ddrace: лазеры или пули этой карты идут по часам сервера: бот ищет маршрут, но у них бег может сорваться");
-    this.emit("event", what);
+    if (!this.liveClockOn()) {
+      const c = clockworkOf(col);
+      const what =
+        unported.size > 0
+          ? t("ddrace: на карте есть {what}: их нет в симуляторе, бот ищет маршрут без них, и там, где они мешают, бег может сорваться", { what: [...unported.keys()].map(unportedKind).join(", ") })
+          : (c?.draggers.length ?? 0) > 0
+            ? t("ddrace: драггеры этой карты выбирают, кого тянуть, по часам сервера: бот ищет маршрут, но у них бег может сорваться")
+            : (c?.guns.length ?? 0) > 0
+              ? t("ddrace: плазменные турели этой карты стреляют по часам сервера: бот ищет маршрут, но у них бег может сорваться")
+              : (c?.bullets.length ?? 0) === 0 && (c?.lights.every((l) => l.steady) ?? true)
+                ? t("ddrace: предметы этой карты ездят по часам сервера: бот ищет маршрут, но там бег может сорваться")
+                : t("ddrace: лазеры или пули этой карты идут по часам сервера: бот ищет маршрут, но у них бег может сорваться");
+      this.emit("event", what);
+      return;
+    }
+    const kinds = clockKinds(col).join(", ");
+    if (live) {
+      this.emit("event", t("ddrace: на этой карте по часам сервера идут {kinds}: бот сверил часы, ищет и бежит маршрут по ним, каждый забег ждёт на старте нужного такта часов", { kinds }));
+      return;
+    }
+    if (unported.size > 0) {
+      const what = [...unported.keys()].map(unportedKind).join(", ");
+      this.emit(
+        "event",
+        kinds === ""
+          ? t("ddrace: на карте есть {what}: их нет в симуляторе, бот ищет маршрут без них, и там, где они мешают, бег может сорваться", { what })
+          : t("ddrace: на карте есть {what}: их нет в симуляторе; ещё по часам сервера идут {kinds}: бот ищет маршрут без всего этого, и там, где оно мешает, бег может сорваться", { what, kinds }),
+      );
+      return;
+    }
+
+    const lc = this.liveClock !== null && this.liveClock.col === col ? this.liveClock : null;
+    const why =
+      lc !== null && lc.wrongWhy !== null
+        ? t(" (часы сервера не помогли: {why})", { why: this.clockWrongText(lc.wrongWhy) })
+        : clockPeriodOf(col).kind !== "periodic"
+          ? t(" (часы сервера здесь не помогают: ход этих вещей не повторяется, маршрут годился бы только на один тик)")
+          : "";
+    this.emit("event", t("ddrace: на этой карте по часам сервера идут {kinds}: бот ищет маршрут без них, и там, где они мешают, бег может сорваться", { kinds }) + why);
   }
 
   private soloRaceFlip(flip: () => void, state: () => string): string {
@@ -3919,10 +4025,12 @@ export class DdnetBot {
 
   private ddraceAnswer(col: Collision): RaceHint | null {
 
-    const refused = this.soloRace() ? null : clockworkRefusal(col);
+    const refused = this.soloRace() ? null : this.clockRefusal(col, false);
     if (refused !== null) return { has: false, why: refused };
 
     const solo = this.soloRace();
+
+    const recipe = solo ? this.soloRecipe(col) : null;
     const h = this.ddraceHint;
     if (h !== null && h.col === col && (h.solo === true) === solo) {
 
@@ -3935,7 +4043,7 @@ export class DdnetBot {
       return h.answer;
     }
 
-    const key = `${mapKeyOf(col, null, "race")}${solo ? "|solo" : ""}`;
+    const key = solo ? this.soloHintKey(col, recipe) : mapKeyOf(col, null, "race");
 
     if (h !== null && h.key === key) {
       h.col = col;
@@ -3946,7 +4054,7 @@ export class DdnetBot {
     const known = solo ? this.ddraceHintKnownSolo : this.ddraceHintKnown;
 
     const maxMs = DDRACE_HINT_MAX_MS * (solo ? soloCourseBuilds(col) : 1);
-    if (known !== null && known.key === key) {
+    if (known !== null && (known.key === key || (solo && this.soloAnswerIs(col, known, recipe)))) {
       this.ddraceHint = { col, key, ...(solo ? { solo: true as const } : {}), map: this.mapName(), started: Date.now(), maxMs, answer: known.answer, worker: null };
       return known.answer;
     }
@@ -3961,7 +4069,7 @@ export class DdnetBot {
       else this.ddraceHintKnown = { key, answer };
     };
     try {
-      const w = new Worker(new URL("./goresHintThread.ts", import.meta.url), { workerData: { kind: "race", snapshot: col.snapshot(), ...(solo ? { solo: true as const } : {}) } satisfies HintInit, resourceLimits: { maxOldGenerationSizeMb: DDRACE_HINT_HEAP_MB, maxYoungGenerationSizeMb: DDRACE_HINT_YOUNG_MB } });
+      const w = new Worker(new URL("./goresHintThread.ts", import.meta.url), { workerData: { kind: "race", snapshot: col.snapshot(), ...(solo ? { solo: true as const } : {}), ...(recipe !== null ? { flags: recipe.flags, ...(recipe.whole ? { whole: true as const } : {}) } : {}) } satisfies HintInit, resourceLimits: { maxOldGenerationSizeMb: DDRACE_HINT_HEAP_MB, maxYoungGenerationSizeMb: DDRACE_HINT_YOUNG_MB } });
       w.unref();
       hint.worker = w;
       w.once("message", (m: unknown) => {
@@ -3979,6 +4087,71 @@ export class DdnetBot {
       hint.answer = { has: false, why: e instanceof Error ? e.message : String(e) };
     }
     return null;
+  }
+
+  private soloHintKey(col: Collision, recipe: SoloRecipe | null): string {
+    return `${mapKeyOf(col, null, "race")}|solo${recipe !== null ? `|recipe ${recipe.whole ? "whole" : "tiles"} ${recipeKey(recipe.flags)}` : ""}`;
+  }
+
+  private soloAnswerIs(col: Collision, known: { key: string; answer: RaceHint }, recipe: SoloRecipe | null): boolean {
+    if (recipe === null || !recipe.whole || !known.answer.has || !known.key.startsWith(`${mapKeyOf(col, null, "race")}|solo`)) return false;
+    const made = known.answer.course.course.recipe;
+    return made !== undefined && recipeKey(made) === recipeKey(recipe.flags);
+  }
+
+  private soloRecipeKept: { col: Collision; recipe: SoloRecipe | null } | null = null;
+  private soloRecipe(col: Collision): SoloRecipe | null {
+    if (this.soloRecipeKept === null || this.soloRecipeKept.col !== col) {
+      const dir = this.goresDir();
+      this.soloFilesRead.clear();
+      const recipe = soloRecipeOf([dir === null ? null : this.readKept(dir, soloKeyOf(col)), this.readKept(this.shippedSoloDir, mapKeyOf(col, null, "race"))], col.width * col.height, (s) => soloFileUnfit(s, col));
+      const sets = recipe?.flags.touch?.length ?? 0;
+      if (sets > 0) this.log(`solo race: the route of this map carries its course's recipe (${sets} touched ${sets === 1 ? "set" : "sets"}): the course is made with it`);
+      this.soloRecipeKept = { col, recipe };
+    }
+    return this.soloRecipeKept.recipe;
+  }
+
+  private readonly soloFilesRead = new Map<string, { stamp: string; sol: MapSolution }>();
+  private readKept(dir: string, key: string): MapSolution | null {
+    const stamp = solutionStamp(dir, key);
+    const sol = loadSolution(dir, key);
+    if (stamp !== null && sol !== null) this.soloFilesRead.set(`${dir}\0${key}`, { stamp, sol });
+    return sol;
+  }
+  private readRoute(dir: string, key: string): MapSolution | null {
+    const at = `${dir}\0${key}`;
+    const kept = this.soloFilesRead.get(at);
+    if (kept !== undefined) {
+      this.soloFilesRead.delete(at);
+      if (solutionStamp(dir, key) === kept.stamp) return kept.sol;
+    }
+    return loadSolution(dir, key);
+  }
+
+  private soloTourOn(): boolean {
+    return this.cfg.soloTour ?? SOLO_TOUR_ENV;
+  }
+
+  private soloStartOn(): boolean {
+    return this.cfg.soloStart ?? SOLO_START_ENV;
+  }
+
+  private soloCourseTaken(host: GoresSolveHost, moved: { course: RaceCourse; said: string }): boolean {
+    if (!this.collisionReady || !this.soloRun()) return false;
+    const col = this.world.collision;
+    const course = moved.course.course;
+    if (course.width !== col.width || course.height !== col.height || host.key !== soloKeyOf(col)) return false;
+    const recipe: SoloRecipe | null = course.recipe !== undefined ? { flags: course.recipe, whole: true } : null;
+    const key = this.soloHintKey(col, recipe);
+    const answer: RaceHint = { has: true, course: moved.course };
+    this.stopDdraceHint();
+    this.ddraceHint = { col, key, solo: true, map: this.mapName(), started: Date.now(), maxMs: 0, answer, worker: null };
+    this.ddraceHintKnownSolo = { key, answer };
+    this.soloRecipeKept = { col, recipe };
+    this.ddraceSrc = null;
+    this.log(`solo race: the search goes on on another course of this map (${moved.said}): the bot plays on that course from here`);
+    return true;
   }
 
   private stopDdraceHint(): void {
@@ -4033,7 +4206,7 @@ export class DdnetBot {
   private shippedSoloOf(col: Collision, source: CourseSource, key: string): MapSolution | null {
     const hash = raceCourseHash(source.course);
     if (this.shippedSoloKept === null || this.shippedSoloKept.key !== key || this.shippedSoloKept.hash !== hash) {
-      const r = shippedSoloRoute(col, source, key, this.shippedSoloDir);
+      const r = shippedSoloRoute(col, source, key, this.shippedSoloDir, (d, k) => this.readRoute(d, k));
       if (r !== null && "why" in r) this.log(`solo race: the shipped route of this map is not taken (${r.why})`);
       this.shippedSoloKept = { key, hash, sol: r !== null && "sol" in r ? r.sol : null };
     }
@@ -4071,6 +4244,362 @@ export class DdnetBot {
     return this.ddraceSrc.source;
   }
 
+  private liveClockOn(): boolean {
+    return this.cfg.liveClock ?? LIVE_CLOCK_ENV;
+  }
+
+  private clockEveryOn(): boolean {
+    return this.liveClockOn() && (this.cfg.clockEvery ?? CLOCK_EVERY_ENV);
+  }
+
+  private liveClockFor(col: Collision): boolean {
+    const lc = this.liveClock;
+    return lc !== null && lc.col === col && lc.ready;
+  }
+
+  private clockRefusal(col: Collision, ready: boolean): string | null {
+    const base = clockworkRefusal(col);
+    if (base === null) return null;
+    if (!this.liveClockOn() || !clockDependent(col) || unportedOf(col).size > 0) return base;
+    const lc = this.liveClock !== null && this.liveClock.col === col ? this.liveClock : null;
+    if (lc !== null && lc.wrongWhy !== null) return t("горес: часы карты не совпали с сервером ({why}): маршрут здесь не играется", { why: this.clockWrongText(lc.wrongWhy) });
+    if (!ready) return null;
+    if (lc === null) {
+      this.liveClock = new LiveClock(col);
+
+      this.world.clockOn = true;
+      this.liveClockSaid = null;
+      this.liveClockLogAt = -1;
+
+      if (this.announced > 0 && this.announced < VERSION_DDNET_MULTI_LASER) this.liveClock.refuse({ kind: "protocol", version: this.announced }, `this client announces version ${this.announced}, below ${VERSION_DDNET_MULTI_LASER}: the server sends no laser item it could check`);
+    }
+    const now = this.liveClock as LiveClock;
+    if (now.wrongWhy !== null) return t("горес: часы карты не совпали с сервером ({why}): маршрут здесь не играется", { why: this.clockWrongText(now.wrongWhy) });
+    if (!now.ready) return t("горес: часы карты сверяются с сервером: маршрут начнётся сам, как только сверятся");
+    return null;
+  }
+
+  private sayClockStuck(why: string | null, origin: number, notQuiet = false): void {
+    if (why === null) return;
+    const key = `${this.mapName()}|${origin}|${notQuiet ? 1 : 0}`;
+    if (this.clockStuckSaid === key) return;
+    this.clockStuckSaid = key;
+    this.log(`live clock: the route is not played: ${why}`);
+    this.emit(
+      "event",
+      this.styled(
+        notQuiet
+          ? t("горес: начало маршрута не тихое (туда достают лазеры, пули, драггеры или турели, или ти не лежит там спокойно): ждать часов сервера там нельзя, маршрут не играется")
+          : t("горес: ни один тик сервера не совпадает с часами маршрута (origin {o}): маршрут не играется", { o: origin }),
+      ),
+    );
+  }
+
+  private clockTeamShared(col: Collision, withMate = false): boolean {
+    const clock = clockworkOf(col);
+    if (clock === null || (clock.draggers.length === 0 && clock.guns.length === 0) || !this.liveClockFor(col)) return false;
+    const self = this.world.getTee(this.ownId);
+    if (self !== undefined && ((self.ddnetFlags ?? 0) & CHARACTERFLAG_SOLO) !== 0) return false;
+    const mate = withMate ? -2 : this.partnerOnServer();
+    const ts = this.teamsState;
+    const own = ts !== null && this.ownId >= 0 && this.ownId < ts.length ? ts[this.ownId] : undefined;
+    for (const t of this.world.allTees()) {
+      if (!t.alive || t.id === this.ownId || t.id === mate || ((t.ddnetFlags ?? 0) & CHARACTERFLAG_SOLO) !== 0) continue;
+      if (own === undefined || ts === null || t.id >= ts.length || ts[t.id] === own) return true;
+    }
+    return false;
+  }
+
+  private teamPickOpen(): boolean {
+    const self = this.world.getTee(this.ownId);
+    if (self !== undefined && ((self.ddnetFlags ?? 0) & CHARACTERFLAG_SOLO) !== 0) return false;
+    const ts = this.teamsState;
+    const own = ts !== null && this.ownId >= 0 && this.ownId < ts.length ? ts[this.ownId] : undefined;
+    if (own !== undefined && own !== 0) return false;
+    return (this.client?.SnapshotUnpacker?.AllObjClientInfo ?? []).some((c) => c.id !== this.ownId);
+  }
+
+  private clockTeamHold(col: Collision, withMate = false): boolean {
+    if (!this.clockTeamShared(col, withMate)) return false;
+    const tick = this.world.tick;
+    const map = this.mapName();
+    const held = this.clockTeamHeldAt;
+    const text = t("горес: {what} этой карты выбирают цель в команде, а в команде бота есть другие игроки: маршрут ждёт (нужна своя команда, /team, или соло)", { what: pickKinds(col) });
+    if (this.clockTeamSaid !== map || held < 0 || tick < held || tick - held > CLOCK_HOLD_REARM_TICKS) {
+      this.clockTeamSaid = map;
+      this.log("live clock: another player is in this bot's DDRace team on a map whose draggers or plasma turrets pick their tee per team: the route waits");
+      this.emit("event", this.styled(text));
+    }
+    this.clockTeamHeldAt = tick;
+    this.clockHold = { text, tick };
+    this.idle();
+    return true;
+  }
+
+  private clockHoldNow(): string | null {
+    const h = this.clockHold;
+    if (h === null || !this.goresOn) return null;
+    const d = this.world.tick - h.tick;
+    return d >= 0 && d <= CLOCK_HOLD_SHOW_TICKS ? this.styled(h.text) : null;
+  }
+
+  private clockTeamGate(client: TwClient, self: TeeState, col: Collision): boolean {
+    const map = this.mapName();
+    let team = this.clockTeam;
+    if (team === null || this.clockTeamMap !== map) {
+      team = new DdraceTeam(0, { solo: true });
+      team.configure(col.svTeam, false, map);
+      team.setTeams(this.teamsState);
+      this.clockTeam = team;
+      this.clockTeamMap = map;
+      if (team.needed) {
+        this.log(`live clock: team mode ${col.svTeam ?? "unknown"}: joining a DDRace team of this bot's own and locking it before the run (the map's draggers or turrets pick their tee per team)`);
+
+        if (this.teamLeave !== null) {
+          this.teamLeave = null;
+          this.log("team: the team being left is left by joining the bot's own");
+        }
+      }
+    }
+    if (!team.needed) {
+
+      for (const n of team.takeNotes()) this.log(`team: ${n}`);
+      for (const e of team.takeEvents()) this.clockTeamEvent(e, team.teamNumber);
+      return false;
+    }
+    const tick = this.world.tick;
+    const r = team.step({ tick, alive: self.alive, pre: true, ownId: this.ownId, mateId: -1, chatHeld: !this.chatBudget.allows("/lock 1", Date.now(), true) });
+    this.teamOut(client, team, r, tick);
+    if (!r.hold) return false;
+    this.clockHold = { text: t("горес: вхожу в свою команду ({what} этой карты выбирают цель в команде)", { what: pickKinds(col) }), tick };
+    this.idle();
+    return true;
+  }
+
+  private clockTeamEvent(e: TeamEvent, number: number): void {
+    if (e === "joined" || e === "locked") this.emit("event", this.styled(t("горес: бот в своей команде {team}: {what} этой карты выбирают цель в команде", { team: number, what: pickKinds(this.world.collision) })));
+    else if (e === "gaveUp") this.emit("event", this.styled(t("горес: не удалось войти в свою команду, бот стоит и попробует снова чуть позже")));
+    else if (e === "disabled") this.emit("event", this.styled(t("горес: сервер не даёт команд (Teams are disabled): маршрут играется, только пока в команде бота нет других игроков")));
+  }
+
+  private liveClockOff(): void {
+    const lc = this.liveClock;
+    if (lc === null) return;
+    this.world.clockOn = false;
+    if (lc.wrongWhy !== null) return;
+    this.liveClock = null;
+    this.liveClockSaid = null;
+    this.liveClockLogAt = -1;
+    if (!lc.ready) return;
+    setClockworkLive(lc.col, false);
+    this.planSim = null;
+    this.shieldSim = null;
+    this.sealSim = null;
+    this.pullSim = null;
+    this.world.applyDrag(() => undefined);
+    this.world.applyPlasma(() => undefined);
+    this.log("live clock: the style is off, the map's clock is followed no more");
+  }
+
+  private clockWarming(col: Collision): boolean {
+
+    if (this.soloLoopsCol === col && this.ddraceOn && this.soloRace()) return true;
+    const lc = this.liveClock;
+    return lc !== null && lc.col === col && lc.wrongWhy === null && !lc.ready && clockworkRefusal(col) !== null;
+  }
+
+  private soloClockLive(col: Collision): boolean {
+    if (!this.liveClockOn() || !clockDependent(col) || unportedOf(col).size > 0 || clockPeriodOf(col).kind !== "periodic") return false;
+    const lc = this.liveClock;
+    return lc === null || lc.col !== col || lc.wrongWhy === null;
+  }
+
+  private soloClockWait(col: Collision): string | null {
+
+    if (this.liveClockOn() && clockDependent(col) && unportedOf(col).size === 0 && !loopsFound(col, this.loopSlice.steps, this.loopSlice.ms)) {
+      this.soloLoopsCol = col;
+      return t("горес: часы карты просчитываются: маршрут начнётся сам, как только просчитаются");
+    }
+    this.soloLoopsCol = null;
+    if (!this.soloClockLive(col)) return null;
+    const r = this.clockRefusal(col, true);
+    return r !== null && this.clockWarming(col) ? r : null;
+  }
+
+  private clockRunLive(col: Collision): boolean {
+    return this.liveClockFor(col) && (!(this.ddraceOn && this.soloRace()) || this.soloClockLive(col));
+  }
+
+  private clockWrongText(w: ClockWrong): string {
+    if (w.kind === "round") return t("сервер начал новый раунд на тике {tick}", { tick: w.tick });
+    if (w.kind === "pause") return t("сервер поставил игру на паузу на тике {tick}", { tick: w.tick });
+    if (w.kind === "laser") return t("лазер в ({x}, {y}) не там, где у симулятора (тик {tick})", { x: w.x, y: w.y, tick: w.tick });
+    if (w.kind === "dragger") return t("драггер в ({x}, {y}), которого у симулятора там нет (тик {tick})", { x: w.x, y: w.y, tick: w.tick });
+    if (w.kind === "protocol") return t("версия клиента {version} слишком старая: сервер не шлёт лазеры", { version: w.version });
+    if (w.kind === "turret") return t("плазменная турель в ({x}, {y}), которой у симулятора там нет (тик {tick})", { x: w.x, y: w.y, tick: w.tick });
+    if (w.kind === "plasma") return t("плазменный снаряд в ({x}, {y}) не оттуда, откуда его выпустил бы симулятор (тик {tick})", { x: w.x, y: w.y, tick: w.tick });
+    if (w.kind === "bullet") return t("пуля безумного дробовика в ({x}, {y}) не там, где у симулятора (тик {tick})", { x: w.x, y: w.y, tick: w.tick });
+    if (w.kind === "pickup") return t("предмет в ({x}, {y}) не там, где у симулятора (тик {tick})", { x: w.x, y: w.y, tick: w.tick });
+    return t("на карте есть то, чего нет в симуляторе: {what}", { what: w.what });
+  }
+
+  private liveClockStep(snap: SnapshotSource): void {
+    const lc = this.liveClock;
+    const col = this.world.collision;
+    if (lc === null || lc.col !== col) return;
+    const wasReady = lc.ready;
+    const info = (snap as { AllObjGameInfo?: { round_start_tick?: number; game_state_flags?: number; warmup_timer?: number }[] }).AllObjGameInfo?.[0];
+    const num = (v: number | undefined): number | undefined => (typeof v === "number" ? v : undefined);
+    lc.observe(this.world.tick, num(info?.round_start_tick), this.world.clockLasers, undefined, undefined, { flags: num(info?.game_state_flags), warmup: num(info?.warmup_timer) }, { projectiles: this.world.clockProjectiles, pickups: this.world.clockPickups, tees: this.world.clockTees });
+    if (!wasReady && lc.ready) {
+      setClockworkLive(col, true);
+      this.planSim = null;
+      this.shieldSim = null;
+      this.sealSim = null;
+      this.pullSim = null;
+      const p = lc.period;
+      this.log(`live clock: following ${this.mapName()} on the server's clock from tick ${lc.tick} (${p.kind === "periodic" ? `alike every ${p.period} ticks from ${p.from}: ${p.what}` : p.kind === "exact" ? `exact: ${p.why}` : p.kind}; the round began at tick ${info?.round_start_tick ?? "?"}; ${lc.checked} beams matched)`);
+
+      const picks = (clockworkOf(col)?.draggers.length ?? 0) + (clockworkOf(col)?.guns.length ?? 0) > 0;
+      const what = pickKinds(col);
+      if (this.goresOn)
+        this.emit(
+          "event",
+          this.styled(
+            picks
+              ? t("горес: часы этой карты сверены с часами сервера (тик {tick}): маршруты играются с тика, совпадающего с их часами; {what} считаются по настройкам самой карты, и сервер, настроенный иначе, может сорвать бег", { tick: lc.tick, what })
+              : t("горес: часы этой карты сверены с часами сервера (тик {tick}): маршруты играются с тика, совпадающего с их часами", { tick: lc.tick }),
+          ),
+        );
+    }
+    if (lc.wrong !== null && this.liveClockSaid !== lc.wrong) {
+      this.liveClockSaid = lc.wrong;
+      this.log(`live clock: ${lc.wrong} (${lc.checked} beams matched before)`);
+
+      setClockworkLive(col, false);
+      this.planSim = null;
+      this.shieldSim = null;
+      this.sealSim = null;
+      this.pullSim = null;
+      if (this.goresOn && lc.wrongWhy !== null) this.emit("event", this.styled(t("горес: часы карты не совпали с сервером ({why}): маршрут здесь не играется", { why: this.clockWrongText(lc.wrongWhy) })));
+      if ((this.gores !== null && this.gores.col === col) || (this.duo !== null && this.duo.col === col)) {
+
+        const leaving = this.team;
+        this.dropGores();
+        if (leaving !== null && leaving.beginLeave(this.world.tick)) {
+          this.teamLeave = leaving;
+          this.log("team: the route is dropped, the server's clock is not the map's: leaving the team");
+        }
+      }
+
+      this.goresNoMapSaid = true;
+    }
+    if (lc.ready) {
+      this.world.applyDrag((id) => lc.dragFor(id, this.world.tick));
+
+      const ts = this.teamsState;
+      const teamOf = (id: number): number | undefined => (ts !== null && id >= 0 && id < ts.length ? ts[id] : undefined);
+
+      this.world.applyPlasma((id) => lc.plasmaFor(id, this.world.tick, (other) => teamOf(id) === undefined || teamOf(other) === undefined || teamOf(id) === teamOf(other)));
+
+      const mate = this.partnerOnServer();
+      const own = teamOf(this.ownId);
+      const solo = (id: number): boolean => ((this.world.getTee(id)?.ddnetFlags ?? 0) & CHARACTERFLAG_SOLO) !== 0;
+      const apart = (id: number): boolean => solo(this.ownId) || solo(id) || (own !== undefined && teamOf(id) !== undefined && teamOf(id) !== own);
+      if (this.gores !== null && this.gores.col === col) {
+        const beams = lc.foreignBeams([this.ownId], apart);
+        const guns = lc.foreignShots([this.ownId], apart);
+        if (beams.length > 0 || guns.length > 0) this.gores.foreignBeams(beams, guns);
+      }
+      if (this.duo !== null && this.duo.col === col) {
+        const mine = mate >= 0 ? [this.ownId, mate] : [this.ownId];
+        const beams = lc.foreignBeams(mine, apart);
+        const guns = lc.foreignShots(mine, apart);
+        if (beams.length > 0 || guns.length > 0) this.duo.foreignBeams(beams, guns);
+      }
+    }
+
+    if (lc.ready && (this.liveClockLogAt < 0 || this.world.tick - this.liveClockLogAt >= LIVE_CLOCK_LOG_TICKS || this.world.tick < this.liveClockLogAt)) {
+      this.liveClockLogAt = this.world.tick;
+      const pf = lc.plasmaFor(this.ownId, this.world.tick);
+      this.log(`live clock: tick ${this.world.tick}, ${lc.checked} beams of the snapshots matched the clockwork${lc.turretsChecked + lc.plasmaChecked > 0 ? `, ${lc.turretsChecked} turrets and ${lc.plasmaChecked} plasma bullets` : ""}${lc.bulletsChecked > 0 ? `, ${lc.bulletsChecked} crazy shotgun bullets` : ""}${lc.pickupsChecked > 0 ? `, ${lc.pickupsChecked} moving pickups` : ""}, the draggers' beams on this tee ${JSON.stringify(lc.dragFor(this.ownId, this.world.tick) ?? [])}${pf === undefined ? "" : `, plasma at it ${pf.shots.length} (turret clocks ${JSON.stringify(pf.clocks)})`}`);
+    }
+  }
+
+  private liveLookup<T extends { clockBase?: number; clockOut?: boolean }>(col: Collision, kind: "gores" | "race" | "duo", load: (key: string) => T | null, keyOf: () => string = () => mapKeyOf(col, null, kind)): { key: string; sol: T | null } {
+    const clock = clockworkOf(col);
+
+    const first = clock?.base ?? 0;
+
+    if (clock === null || !this.clockRunLive(col)) {
+      resetClockBase(col);
+      const k = keyOf();
+      return { key: k, sol: load(k) };
+    }
+    const p = clockPeriodOf(col);
+
+    const own = liveSolveBase(col);
+
+    const outBase = p.kind === "periodic" && p.from === 0 ? 0 : -1;
+
+    const solo = this.soloRun();
+    const bases = [...new Set([own, 0, first, ...this.liveClockBases()])].filter((b) => Number.isInteger(b) && b >= 0 && b <= MAX_CLOCK_BASE && b !== outBase);
+    let firstKey: string | null = null;
+    for (const b of bases) {
+      setClockBase(col, b);
+      const key = keyOf();
+      firstKey ??= key;
+      const sol = load(key);
+      if (sol === null) continue;
+
+      if (sol.clockOut === true || (solo && sol.clockOut !== false)) {
+        if (!this.liveSkipSaid.has(key)) {
+          this.liveSkipSaid.add(key);
+          this.log(
+            sol.clockOut === true
+              ? "live clock: the stored route of this map was searched with the clockwork left out: it is no route of the server's clock and is skipped"
+              : "live clock: the stored route of this map does not say it was searched on the clock (the solo race's search without the live clock leaves the clockwork out): it is skipped",
+          );
+        }
+        continue;
+      }
+
+      const never = this.neverPlays(col, sol);
+      if (never !== null) {
+        if (!this.liveSkipSaid.has(key)) {
+          this.liveSkipSaid.add(key);
+
+          const then = p.kind === "periodic" && this.cfg.second !== true ? `the route is solved at base ${own}` : "no route is played from it";
+          this.log(`live clock: the stored route of this map at clock base ${sol.clockBase ?? 0} is skipped: ${never}; ${then}`);
+        }
+        continue;
+      }
+      setClockBase(col, sol.clockBase ?? 0);
+      return { key, sol };
+    }
+    setClockBase(col, own);
+    return { key: firstKey ?? keyOf(), sol: null };
+  }
+
+  private neverPlays(col: Collision, sol: { clockBase?: number }): string | null {
+    const st = (sol as { sections?: { startState?: Float64Array }[] }).sections?.[0]?.startState;
+    if (st === undefined) return null;
+    const origin = (sol.clockBase ?? 0) + st[FLAT_TICK];
+    const p = clockPeriodOf(col);
+    if (p.kind === "periodic" && origin < p.from) return `its clock origin ${origin} is before the clockwork's period begins (tick ${p.from}): no server tick is alike it`;
+    if (p.kind === "exact" && origin < this.world.tick) return `its clock origin ${origin} is past (the server is at tick ${this.world.tick}) and the clockwork never repeats`;
+    return null;
+  }
+
+  private liveClockBases(): number[] {
+    if (this.cfg.liveClockBases !== undefined) return this.cfg.liveClockBases;
+    if (LIVE_CLOCK_BASES_BAD.length > 0 && !this.liveClockBasesSaid) {
+      this.liveClockBasesSaid = true;
+      this.log(`live clock: DDNET_AI_LIVE_CLOCK_BASES has what is no clock base (a whole number of ticks from 1 to ${MAX_CLOCK_BASE}): ${LIVE_CLOCK_BASES_BAD.join(", ")}, left out`);
+    }
+    return LIVE_CLOCK_BASES_ENV;
+  }
+
   private styleSourceOf(col: Collision): CourseSource | null {
     return this.ddraceOn ? this.ddraceSourceOf(col) : this.goresSourceOf(col);
   }
@@ -4079,14 +4608,35 @@ export class DdnetBot {
     return this.ddraceOn ? "race" : "gores";
   }
 
-  private styleStart(): { kind: SourceKind; course?: RaceCourse; courseHash?: string; weapons?: true; ladder?: true } {
+  private styleStart(): { kind: SourceKind; course?: RaceCourse; courseHash?: string; weapons?: true; ladder?: true; tour?: true; start?: true; recipe?: SoloRecipe } {
 
     if (!this.ddraceOn) return this.gores === null ? { kind: "gores" } : { kind: "gores", courseHash: goresCourseHash(this.gores.source.course) };
 
     const a = this.ddraceHint !== null && (this.ddraceHint.solo === true) === this.soloRace() ? this.ddraceHint.answer : undefined;
 
-    const solo = this.soloRace() ? { weapons: true as const, ladder: true as const } : {};
-    return a !== undefined && a !== null && a.has ? { kind: "race", course: a.course, ...solo } : { kind: "race", ...solo };
+    const solo = this.soloRace() ? { weapons: true as const, ladder: true as const, ...(this.soloTourOn() ? { tour: true as const } : {}), ...(this.soloStartOn() ? { start: true as const } : {}) } : {};
+    if (a !== undefined && a !== null && a.has) return { kind: "race", course: a.course, ...solo };
+
+    const recipe = this.soloRace() && this.collisionReady ? this.soloRecipe(this.world.collision) : null;
+    return { kind: "race", ...solo, ...(recipe !== null ? { recipe } : {}) };
+  }
+
+  private startThread(host: GoresSolveHost, col: Collision, key: string, resume: MapSolution | null, partial: { pass: number; sol: MapSolution } | null, from: Pick<MapSolution, "clockBase"> | null): boolean {
+    if (this.threadRefusal(col) !== null) return false;
+    host.start(col, key, resume, {}, partial, this.threadStart(col, from));
+    return true;
+  }
+
+  private threadRefusal(col: Collision): string | null {
+    if (!this.clockRunLive(col)) return null;
+    const p = clockPeriodOf(col);
+    return p.kind === "exact" ? p.why : null;
+  }
+
+  private threadStart(col: Collision, from: Pick<MapSolution, "clockBase"> | null): { kind: SourceKind; course?: RaceCourse; courseHash?: string; weapons?: true; ladder?: true; tour?: true; start?: true; recipe?: SoloRecipe; clock?: true; clockEvery?: true; clockBase?: number } {
+    if (!this.clockRunLive(col)) return this.styleStart();
+    const base = from?.clockBase ?? liveSolveBase(col);
+    return { ...this.styleStart(), clock: true, clockBase: base, ...(this.clockEveryOn() ? { clockEvery: true as const } : {}) };
   }
 
   private partnerOnServer(): number {
@@ -4196,11 +4746,13 @@ export class DdnetBot {
     return false;
   }
 
-  private goresCommand(on: boolean, ddrace = false): string {
+  private goresCommand(on: boolean, ddrace = false, keepClock = false): string {
     if (!on) {
       if (!this.goresOn) return "gores: off";
       const was = this.ddraceOn;
-      const leaving = was ? this.team : null;
+
+      const leaving = (was ? this.team : null) ?? (this.clockTeam !== null && this.clockTeamMap === this.mapName() ? this.clockTeam : null);
+      this.clockTeam = null;
 
       this.dropGores();
 
@@ -4213,6 +4765,7 @@ export class DdnetBot {
       this.ddraceHold = null;
       if (was) this.releaseShowOthers();
       this.goresFloat(false);
+      if (!keepClock) this.liveClockOff();
 
       if (this.timing !== null) this.timing.clock.fixedHold = null;
       if (!this.goresTimingWas) this.setInputTiming(false);
@@ -4233,8 +4786,8 @@ export class DdnetBot {
     if (ddrace && this.partnerOnServer() < 0 && !this.soloRace()) return this.cfg.second === true ? t("ddrace: нужен первый бот на этом сервере") : this.partnerName !== "" ? t("ddrace: второй бот ещё не на сервере, попробуй через минуту") : t("ddrace: нужен второй бот (дамми) на этом сервере: включи его в окне");
     const col = this.world.collision;
 
-    const refused = ddrace && this.soloRace() ? null : clockworkRefusal(col);
-    if (refused !== null) return ddrace ? asDdrace(refused) : refused;
+    const refused = ddrace && this.soloRace() ? null : this.clockRefusal(col, false);
+    if (refused !== null && !this.clockWarming(col)) return ddrace ? asDdrace(refused) : refused;
 
     const teamWhy = ddrace && this.soloRace() ? this.soloTeamRefusal(col) : null;
     if (teamWhy !== null) return teamWhy;
@@ -4247,7 +4800,7 @@ export class DdnetBot {
       building = a === null;
     } else if (!ddrace && this.goresSourceOf(col) === null) return "gores: this map has no gores course (no spawn with a way to a finish line): staying as it is";
 
-    const switched = this.goresOn && this.ddraceOn !== ddrace ? `${this.goresCommand(false)}; ` : "";
+    const switched = this.goresOn && this.ddraceOn !== ddrace ? `${this.goresCommand(false, false, true)}; ` : "";
 
     if (this.goresOn && this.ddraceOn === ddrace && ((this.gores !== null && this.gores.col === col) || (this.duo !== null && this.duo.col === col))) {
 
@@ -4304,12 +4857,21 @@ export class DdnetBot {
       const solving = building ? true : this.startGores(col);
       this.ddraceRelay(true);
 
+      if (!solving && this.clockWarming(col)) {
+        this.goresNoMapSaid = true;
+        return `${switched}${ended}${gave}${asDdrace(t("горес: часы карты сверяются с сервером: маршрут начнётся сам, как только сверятся"))}`;
+      }
+
       if (building) this.ddraceBuildSaid = true;
 
       const mateNote = this.soloRace() && this.partnerOnServer() >= 0 && this.gores?.source.weapons === true ? `; ${t("ddrace: второй бот на сервере, маршрут со стрельбой стоит, пока он здесь: выключи второго бота")}` : "";
       return `${switched}${ended}${gave}${building ? t("ddrace: строю трассу…") : `${t("ddrace: включён")} -- ${solving ? (this.cfg.second === true ? t("маршрут берётся у первого бота (он решает его в фоне), дальше бот бежит от старта до финиша вместе с первым ботом") : this.soloRace() ? t("маршрут решается в фоне или берётся с диска, дальше бот бежит от старта до финиша один") : t("маршрут решается в фоне или берётся с диска, дальше бот бежит от старта до финиша вместе со вторым ботом")) : t("нет трассы")}${mateNote}`}`;
     }
     const solving = this.startGores(col);
+    if (!solving && this.clockWarming(col)) {
+      this.goresNoMapSaid = true;
+      return `${switched}${ended}${gave}${t("горес: часы карты сверяются с сервером: маршрут начнётся сам, как только сверятся")}`;
+    }
     return `${switched}${ended}${gave}gores: on -- ${solving ? "the route is being solved on a thread (or read from disk), then it runs from the start to the finish" : "no course"} and it fights nobody`;
   }
 
@@ -4332,10 +4894,12 @@ export class DdnetBot {
     setFloat32(goresFloatBots > 0);
   }
 
-  private startGores(col: Collision): boolean {
+  private startGores(col: Collision, keep: GoresSolveHost | null = null): boolean {
 
-    const refused = this.ddraceOn && this.soloRace() ? null : clockworkRefusal(col);
+    const refused = this.ddraceOn && this.soloRace() ? this.soloClockWait(col) : this.clockRefusal(col, true);
     if (refused !== null) {
+
+      if (this.clockWarming(col)) return false;
       this.dropGores();
       this.goresFloat(false);
       return false;
@@ -4371,21 +4935,32 @@ export class DdnetBot {
     }
 
     if (this.ddraceOn && !this.soloRun()) this.ddraceRiskNote(source);
-
-    const styleKey = mapKeyOf(col, null, this.styleKind());
-    const key = this.soloRun() ? soloKeyOf(col) : styleKey;
-    const kept = this.goresHost !== null && this.goresHost.running && this.goresHost.key === key ? this.goresHost : null;
-    this.dropGores(kept === null);
     const dir = this.goresDir();
+
+    const soloKey = this.soloRun() ? (): string => soloKeyOf(col) : undefined;
+
+    const live = this.clockRunLive(col);
+    const found = this.liveLookup(col, this.styleKind(), (k) => (dir === null || !live ? null : loadSolution(dir, k)), soloKey);
+    const key = found.key;
+    const styleKey = mapKeyOf(col, null, this.styleKind());
+
+    let kept = this.goresHost !== null && (this.goresHost.running || this.goresHost === keep) && this.goresHost.key === key && this.goresHost.clockOut === (clockDependent(col) ? !live : undefined) ? this.goresHost : null;
+
+    if (kept !== null && kept.touring && kept.courseHash !== raceCourseHash(source.course)) {
+      const on = kept.courseNow;
+      kept.takeCourse();
+      if (on !== null && keep === null && this.soloCourseTaken(kept, on)) return this.startGores(col, kept);
+      kept = null;
+    }
+    this.dropGores(kept === null);
 
     const second = this.cfg.goresPolish === false && dir !== null;
 
-    const fitting = (k: string): MapSolution | null => {
-      const s = dir === null ? null : loadSolution(dir, k);
-      return s !== null && solutionFits(s, source) && clockBaseMismatch(s, col) === null ? s : null;
-    };
+    const fits = (s: MapSolution | null): MapSolution | null => (s !== null && solutionFits(s, source) && clockBaseMismatch(s, col) === null && clockOutMismatch(s, col, live) === null ? s : null);
+    const fitting = (k: string): MapSolution | null => fits(dir === null ? null : this.readRoute(dir, k));
 
-    const own = fitting(key);
+    const reread = dir === null ? null : this.readRoute(dir, key);
+    const own = fits(reread !== null && live && (reread.clockOut === true || (this.soloRun() && reread.clockOut !== false) || this.neverPlays(col, reread) !== null) ? null : reread);
     let stored = own;
 
     if (key !== styleKey && (stored === null || !stored.complete)) {
@@ -4402,15 +4977,19 @@ export class DdnetBot {
 
     let shippedSolo = false;
     if (this.soloRun()) {
-      const pick = soloRouteFor(stored, () => this.shippedSoloOf(col, source, styleKey));
+
+      const pick = soloRouteFor(stored, () => (live ? null : this.shippedSoloOf(col, source, styleKey)));
       shippedSolo = pick?.from === "shipped";
       if (pick !== null) stored = pick.sol;
     }
+
+    this.soloFilesRead.clear();
 
     const driver = new GoresDriver(col, source, {
       killCooldownTicks: KILL_COOLDOWN_TICKS,
       ...(this.ddraceOn ? { repeatAfterTicks: this.cfg.second === true ? DDRACE_SECOND_RESTART_TICKS : DDRACE_FIRST_RESTART_TICKS } : {}),
       ...(this.soloRun() ? SOLO_RACE_DRIVER_OPTS : {}),
+      ...(live ? { liveClock: true, ...(this.clockEveryOn() ? { clockEvery: true } : {}) } : {}),
     });
     if (this.soloRun()) driver.startedBefore = () => this.lifeRaceStarted();
     driver.setSwitchSeed((sim) => this.world.seedSwitches(sim));
@@ -4461,6 +5040,7 @@ export class DdnetBot {
     this.goresFailSaid = false;
     this.goresGaveUpSaid = false;
     this.goresRungSaid = "";
+    let noSolve = false;
 
     if (kept === null && key !== this.soloSearchKey) {
       this.soloSearchBaseMs = 0;
@@ -4478,24 +5058,35 @@ export class DdnetBot {
 
     else if (!second && !noSearch && !budgetSpent && !(this.soloRun() && stored !== null && stored.complete) && (stored === null || !stored.complete || (this.goresPolishes() && (stored.polish ?? 0) < POLISH_PASSES.length))) {
 
-      this.goresHost ??= new GoresSolveHost({ plays: (sol) => this.goresPlays(sol), polish: this.goresPolishes() });
-      this.goresThrottle(this.fighting());
-      this.goresHost.start(col, key, stored, {}, partial, this.styleStart());
-    }
-    if (shippedSolo) this.emit("event", t("ddrace: готовый маршрут этой карты идёт вместе с ботом и проверен целиком: бот бежит его сразу"));
+      const never = this.threadRefusal(col);
+      if (never !== null) {
+        noSolve = true;
+        this.log(`live clock: no route is solved on ${this.mapName()} (its clockwork never repeats: ${never}); a stored one for a tick of this server ahead plays`);
+      } else {
 
-    else if (budgetSpent) this.log("ddrace: the route search of this visit of the map is over (its limit spent, or 0): none is started again");
-
-    else if (noSearch && !second) {
-      this.soloSearchSpent = true;
-      if (!zeroBudget) this.emit("event", t("ddrace: батарея телефона ниже {n}%, поэтому бот не ищет маршрут этой карты и бегает только готовое; поиск начнётся в следующий заход на карту, когда телефон заряжен или на зарядке", { n: BATTERY_LOW_PCT }));
-      else this.emit("event", stored === null ? t("ddrace: готового маршрута для этой карты нет, а поиск выключен (!searchlimit 0): бот ждёт маршрут из общего набора") : t("ddrace: маршрут этой карты найден не целиком, а поиск выключен (!searchlimit 0): бот бегает найденную часть"));
+        this.goresHost ??= new GoresSolveHost({ plays: (sol) => this.goresPlays(sol), polish: this.goresPolishes() });
+        this.goresThrottle(this.fighting());
+        this.startThread(this.goresHost, col, key, stored, partial, stored);
+      }
     }
 
-    else if (this.soloRun() && stored === null) this.emit("event", t("ddrace: готового маршрута для этой карты нет: бот ищет его сам (ход поиска в строке состояния) и пока бегает найденную часть"));
-    else this.emit("event", second && !(stored !== null && stored.complete) ? this.styled(t("горес: маршрут берётся у первого бота, свой не решается")) : stored === null ? this.styled(t("горес: маршрут решается в фоне")) : stored.complete ? this.styled(t("горес: маршрут этой карты взят с диска")) : this.styled(t("горес: маршрут этой карты взят с диска, решение продолжается")));
+    if (keep === null) {
+      if (shippedSolo) this.emit("event", t("ddrace: готовый маршрут этой карты идёт вместе с ботом и проверен целиком: бот бежит его сразу"));
 
-    if ((stored === null || !stored.complete) && dir !== null && this.cfg.goresPack !== false && this.cfg.goresPolish !== false && (!this.ddraceOn || this.soloRun())) this.fetchGoresPack(col, key, dir, driver, source);
+      else if (budgetSpent) this.log("ddrace: the route search of this visit of the map is over (its limit spent, or 0): none is started again");
+
+      else if (noSearch && !second) {
+        this.soloSearchSpent = true;
+        if (!zeroBudget) this.emit("event", t("ddrace: батарея телефона ниже {n}%, поэтому бот не ищет маршрут этой карты и бегает только готовое; поиск начнётся в следующий заход на карту, когда телефон заряжен или на зарядке", { n: BATTERY_LOW_PCT }));
+        else this.emit("event", stored === null ? t("ddrace: готового маршрута для этой карты нет, а поиск выключен (!searchlimit 0): бот ждёт маршрут из общего набора") : t("ddrace: маршрут этой карты найден не целиком, а поиск выключен (!searchlimit 0): бот бегает найденную часть"));
+      }
+
+      else if (this.soloRun() && stored === null && !noSolve) this.emit("event", t("ddrace: готового маршрута для этой карты нет: бот ищет его сам (ход поиска в строке состояния) и пока бегает найденную часть"));
+
+      else this.emit("event", noSolve ? this.styled(stored === null ? t("горес: часы этой карты не повторяются: маршрут здесь не решается, играется только сохранённый для тика этого сервера") : t("горес: маршрут этой карты взят с диска")) : second && !(stored !== null && stored.complete) ? this.styled(t("горес: маршрут берётся у первого бота, свой не решается")) : stored === null ? this.styled(t("горес: маршрут решается в фоне")) : stored.complete ? this.styled(t("горес: маршрут этой карты взят с диска")) : this.styled(t("горес: маршрут этой карты взят с диска, решение продолжается")));
+    }
+
+    if ((stored === null || !stored.complete) && dir !== null && this.cfg.goresPack !== false && this.cfg.goresPolish !== false && (!this.ddraceOn || this.soloRun()) && !live) this.fetchGoresPack(col, key, dir, driver, source);
     return true;
   }
 
@@ -4509,7 +5100,7 @@ export class DdnetBot {
       return false;
     }
 
-    const found = shipped !== null ? { sol: shipped, from: "shipped" as const } : source !== null ? duoRouteFor(dir, col, source) : null;
+    const found = shipped !== null ? { sol: shipped, from: "shipped" as const } : source !== null ? duoRouteFor(dir, col, source, undefined, (load) => this.liveLookup(col, "duo", load).sol) : null;
     if (found === null) return false;
     const sol = found.sol;
     if (found.from === "shipped") this.log("ddrace: the duo route is the one shipped with the bot (src/plan/duoRoutes)");
@@ -4517,7 +5108,7 @@ export class DdnetBot {
     const main = duoMainTee(sol, this.duoMainRole());
     const tee = duoTeeOf(main.tee, this.cfg.second === true);
     try {
-      driver = new DuoDriver(col, sol, tee, { restartTicks: DUO_RESTART_TICKS[tee] });
+      driver = new DuoDriver(col, sol, tee, { restartTicks: DUO_RESTART_TICKS[tee], ...(this.liveClockFor(col) ? { liveClock: true } : {}) });
 
       this.log(`ddrace: the duo route: this bot plays tee ${tee} (the first bot's tee: ${main.why})`);
     } catch (e) {
@@ -4687,7 +5278,10 @@ export class DdnetBot {
       }
     }
     for (const n of team.takeNotes()) this.log(`team: ${n}`);
-    for (const e of team.takeEvents()) this.teamEvent(e, team.teamNumber);
+    for (const e of team.takeEvents()) {
+      if (team.solo) this.clockTeamEvent(e, team.teamNumber);
+      else this.teamEvent(e, team.teamNumber);
+    }
     if (r.kill && tick - this.lastKillTick >= KILL_COOLDOWN_TICKS && this.sendKill(client)) {
       this.lastKillTick = tick;
       this.stats.selfKills++;
@@ -4746,6 +5340,8 @@ export class DdnetBot {
   private takeGoresPack(col: Collision, key: string, driver: GoresDriver, given: MapSolution): void {
     if (!this.goresOn || this.goresKey !== key || this.gores !== driver || driver.col !== col || this.world.collision !== col) return;
 
+    if (this.clockRunLive(col)) return;
+
     const sol = given.key === key ? given : { ...given, key };
     if (!sol.complete) {
       goresPackMissed(key, "absent");
@@ -4792,7 +5388,7 @@ export class DdnetBot {
     this.goresThrottle(this.fighting());
 
     if (!this.goresPolishes()) return;
-    this.goresHost.start(col, key, sol, {}, null, this.styleStart());
+    this.startThread(this.goresHost, col, key, sol, null, sol);
   }
 
   private goresPolishes(): boolean {
@@ -4893,10 +5489,11 @@ export class DdnetBot {
   }
 
   private goresSolveAlone(gores: GoresDriver): void {
+    if (this.threadRefusal(gores.col) !== null) return;
     this.goresOwnSolve = true;
     this.goresHost ??= new GoresSolveHost({ plays: (sol) => this.goresPlays(sol), polish: false });
     this.goresThrottle(this.fighting());
-    this.goresHost.start(gores.col, this.goresKey, gores.solution, {}, null, this.styleStart());
+    this.startThread(this.goresHost, gores.col, this.goresKey, gores.solution, null, gores.solution);
     this.emit("event", this.styled(t("горес: первый бот давно не пишет маршрут этой карты, второй решает её сам")));
   }
 
@@ -4912,7 +5509,8 @@ export class DdnetBot {
     if (source === null) return null;
 
     if (!solutionFits(sol, source)) return false;
-    const probe = new GoresDriver(col, source, { killCooldownTicks: KILL_COOLDOWN_TICKS });
+
+    const probe = new GoresDriver(col, source, { killCooldownTicks: KILL_COOLDOWN_TICKS, ...(this.clockRunLive(col) ? { liveClock: true, ...(this.soloRun() ? { clockMarkOnly: true } : {}) } : {}) });
     probe.setSolution(sol);
     return probe.playable;
   }
@@ -5107,7 +5705,7 @@ export class DdnetBot {
 
     else if (!this.soloRun()) {
       this.goresThrottle(this.fighting());
-      host.start(gores.col, this.goresKey, sol, {}, null, this.styleStart());
+      this.startThread(host, gores.col, this.goresKey, sol, null, sol);
     }
   }
 
@@ -5134,7 +5732,15 @@ export class DdnetBot {
     this.goresLiveKey = "";
   }
 
-  private drainGores(driver: GoresDriver, host: GoresSolveHost): void {
+  private drainGores(driver: GoresDriver, host: GoresSolveHost): boolean {
+
+    const moved = host.touring ? host.takeCourse() : null;
+    if (moved !== null) {
+      if (this.soloCourseTaken(host, moved)) this.startGores(this.world.collision, host);
+
+      else host.cancel();
+      return true;
+    }
     const fresh = host.takeSections();
 
     if (fresh !== null) this.goresRestartWait = GORES_RESTART_MS;
@@ -5188,9 +5794,10 @@ export class DdnetBot {
     }
     this.saveGores(ended);
 
-    if (this.soloSearchOver(host, st)) return;
+    if (this.soloSearchOver(host, st)) return false;
 
     if (st.state === "failed" && host.threadLost) this.goresRestart(driver, host);
+    return false;
   }
 
   private soloSearchOver(host: GoresSolveHost, st: GoresSolveStatus): boolean {
@@ -5242,12 +5849,15 @@ export class DdnetBot {
     if (hold === null || driver === null) return "search more: nothing to go on with (the solo race's search of this map was not stopped)";
     if (hold === "off") return "search more: the search is off (!searchlimit 0): choose a limit first";
     if (hold === "battery") return `search more: the phone's battery is below ${BATTERY_LOW_PCT}% and not charging`;
+    const never = this.threadRefusal(driver.col);
+    if (never !== null) return `search more: no route is solved on this map on the live clock (its clockwork never repeats: ${never})`;
     const key = this.goresKey;
     const dir = this.goresDir();
     const source = this.styleSourceOf(driver.col);
     let stored = dir === null ? null : loadSolution(dir, key);
 
-    if (stored !== null && (stored.complete || source === null || !solutionFits(stored, source) || clockBaseMismatch(stored, driver.col) !== null)) stored = null;
+    const live = this.clockRunLive(driver.col);
+    if (stored !== null && (stored.complete || source === null || !solutionFits(stored, source) || clockBaseMismatch(stored, driver.col) !== null || clockOutMismatch(stored, driver.col, live) !== null || (live && clockDependent(driver.col) && stored.clockOut !== false))) stored = null;
     stored ??= driver.solution;
     this.soloSearchBaseMs = 0;
     this.soloSearchLastMs = 0;
@@ -5259,7 +5869,7 @@ export class DdnetBot {
     this.goresDoneSeen = false;
     this.goresHost ??= new GoresSolveHost({ plays: (sol) => this.goresPlays(sol), polish: this.goresPolishes() });
     this.goresThrottle(this.fighting());
-    this.goresHost.start(driver.col, key, stored, {}, null, this.styleStart());
+    this.startThread(this.goresHost, driver.col, key, stored, null, stored);
     const b = this.cfg.soloSearchBudgetMs;
     this.emit("event", b === undefined ? t("ddrace: поиск маршрута этой карты запущен снова, с найденного места") : t("ddrace: поиск маршрута этой карты запущен снова, с найденного места: ещё до {n} мин", { n: Math.round(b / 60_000) }));
     return `search more: on again from ${stored === null ? 0 : stored.sections.length} sections${b === undefined ? "" : `, up to ${Math.round(b / 60_000)} min more`}`;
@@ -5272,17 +5882,28 @@ export class DdnetBot {
       return;
     }
     if (now < this.goresRestartAt) return;
+
+    if (this.threadRefusal(driver.col) !== null) return;
     this.goresRestartAt = -1;
     this.goresRestartWait = Math.min(this.goresRestartWait * 2, GORES_RESTART_MAX_MS);
     this.goresFailSaid = false;
     this.emit("event", this.styled(t("горес: поток решения потерян, запускаю его снова с того места, где он остановился")));
     this.goresThrottle(this.fighting());
-    host.start(driver.col, this.goresKey, host.solution(), {}, null, this.styleStart());
+    this.startThread(host, driver.col, this.goresKey, host.solution(), null, host.solution() ?? driver.solution);
     const dir = this.goresDir();
     const source = this.ddraceOn && !this.soloRun() ? null : this.styleSourceOf(driver.col);
-    if (dir !== null && source !== null && this.cfg.goresPack !== false && this.cfg.goresPolish !== false && driver.solution?.complete !== true) {
+
+    if (dir !== null && source !== null && this.cfg.goresPack !== false && this.cfg.goresPolish !== false && driver.solution?.complete !== true && !this.clockRunLive(driver.col)) {
       goresPackMisses.delete(this.goresKey);
       this.fetchGoresPack(driver.col, this.goresKey, dir, driver, source);
+    }
+  }
+
+  private goresPackAgain(col: Collision, gores: GoresDriver): void {
+    if ((!this.ddraceOn || this.soloRun()) && this.cfg.goresPolish !== false && this.cfg.goresPack !== false && this.goresPackFlight !== gores && !(gores.solution !== null && gores.solution.complete) && this.goresHost?.solution()?.complete !== true && !(this.goresBetter?.complete === true) && !this.clockRunLive(col)) {
+      const dir = this.goresDir();
+      const source = this.styleSourceOf(col);
+      if (dir !== null && source !== null && goresPackMisses.has(this.goresKey) && goresPackMissOver(this.goresKey)) this.fetchGoresPack(col, this.goresKey, dir, gores, source);
     }
   }
 
@@ -5348,7 +5969,7 @@ export class DdnetBot {
 
   private ddraceNoCourseText(why: string): string {
 
-    if (why === clockworkRefusal(this.world.collision)) return asDdrace(why);
+    if (why === this.clockRefusal(this.world.collision, false)) return asDdrace(why);
     return why === DDRACE_HINT_TIMEOUT_WHY
       ? t("ddrace: поиск трассы не уложился в {m} мин, остановлен: загрузи карту заново, и он начнётся снова", { m: Math.round((this.ddraceHint?.maxMs ?? DDRACE_HINT_MAX_MS) / 60_000) })
       : t("ddrace: на этой карте нет рейс-трассы (причина: {why})", { why });
@@ -5403,6 +6024,8 @@ export class DdnetBot {
       this.idle();
       return;
     }
+
+    if (duo.clockLocked && duo.meetsTeamPick && duo.phaseName !== "go" && this.clockTeamHold(duo.col)) return;
     const tick = this.world.tick;
     const id = this.partnerOnServer();
     const partner = id < 0 ? null : (this.world.getTee(id) ?? null);
@@ -5435,6 +6058,7 @@ export class DdnetBot {
       if (this.timing !== null) this.timing.clock.fixedHold = this.goresLag;
     }
     for (const n of duo.takeNotes()) this.log(`duo: ${n}`);
+    this.sayClockStuck(duo.clockStuck, duo.clockOrigin);
     if (duo.gaveUp !== this.duoGaveUpSaid) {
       this.duoGaveUpSaid = duo.gaveUp;
       if (duo.gaveUp) this.emit("event", t("ddrace: общий маршрут раз за разом не начинается или срывается, боты стоят и попробуют снова чуть позже"));
@@ -5487,7 +6111,7 @@ export class DdnetBot {
         if (!this.goresNoMapSaid) {
           this.goresNoMapSaid = true;
 
-          this.emit("event", this.styled((this.ddraceOn && this.soloRace() ? null : clockworkRefusal(col)) ?? t("горес: на этой карте нет gores-трассы, бот ждёт (!style default, чтобы играть как обычно)")));
+          this.emit("event", this.styled((this.ddraceOn && this.soloRace() ? this.soloClockWait(col) : this.clockRefusal(col, true)) ?? t("горес: на этой карте нет gores-трассы, бот ждёт (!style default, чтобы играть как обычно)")));
         }
         this.idle();
         return;
@@ -5496,16 +6120,15 @@ export class DdnetBot {
     }
     const gores = this.gores;
     if (gores === null) return;
-    if (this.goresHost !== null && this.goresHost.state !== "off") this.drainGores(gores, this.goresHost);
+    if (this.goresHost !== null && this.goresHost.state !== "off" && this.drainGores(gores, this.goresHost)) {
+
+      this.idle();
+      return;
+    }
     this.ddraceStuckNote();
 
     if (this.cfg.goresPolish === false && !(gores.solution !== null && gores.solution.complete)) this.goresPeekFile();
-
-    if ((!this.ddraceOn || this.soloRun()) && this.cfg.goresPolish !== false && this.cfg.goresPack !== false && this.goresPackFlight !== gores && !(gores.solution !== null && gores.solution.complete) && this.goresHost?.solution()?.complete !== true && !(this.goresBetter?.complete === true)) {
-      const dir = this.goresDir();
-      const source = this.styleSourceOf(col);
-      if (dir !== null && source !== null && goresPackMisses.has(this.goresKey) && goresPackMissOver(this.goresKey)) this.fetchGoresPack(col, this.goresKey, dir, gores, source);
-    }
+    this.goresPackAgain(col, gores);
 
     if (this.ddraceOn && !this.soloRace()) {
       if (this.partnerOnServer() < 0) {
@@ -5548,6 +6171,46 @@ export class DdnetBot {
     gores.noteKill(this.lastKillTick);
 
     const held = this.timing !== null && this.inputTimingOn && INPUT_TIMING_STAMP && this.timing.clock.fixedHold !== null;
+
+    if (gores.clockLocked && !held) {
+      if (!this.clockNoTimingSaid) {
+        this.clockNoTimingSaid = true;
+        this.emit("event", this.styled(t("горес: маршрут по часам сервера играется только с входным таймингом (!timing on), бот стоит")));
+      }
+      this.goresClockHeld = true;
+      this.idle();
+      return;
+    }
+    this.clockNoTimingSaid = false;
+
+    if (gores.clockLocked && gores.meetsTeamPick && gores.startTick < 0) {
+
+      if (this.ddraceOn && !this.soloRace()) {
+        const text = t("ddrace: {what} этой карты выбирают одну цель на команду, а оба бота в одной команде: сольный маршрут здесь не играется", { what: pickKinds(gores.col) });
+        const key = `${this.mapName()}|${gores.clockOriginTick}`;
+        if (this.pairPickSaid !== key) {
+          this.pairPickSaid = key;
+          this.log("live clock: the solo route meets a dragger or a turret, which pick their tee per DDRace team, and both bots are in one team: the route is not played");
+          this.emit("event", text);
+        }
+        this.clockHold = { text, tick: this.world.tick };
+        this.goresClockHeld = true;
+        this.idle();
+        return;
+      }
+
+      if (this.clockTeamGate(client, self, gores.col) || this.clockTeamHold(gores.col, true)) {
+        this.goresClockHeld = true;
+        return;
+      }
+    }
+
+    gores.strangersMayPick(gores.clockLocked && gores.meetsTeamPick && this.teamPickOpen());
+
+    if (this.goresClockHeld) {
+      this.goresClockHeld = false;
+      gores.resume(this.world.tick);
+    }
     const lag = held ? this.goresLag : this.lagTicks();
     if (held) this.noteGoresNeed();
 
@@ -5564,6 +6227,12 @@ export class DdnetBot {
       }
     }
     const r = gores.step(self, this.world.tick, lag);
+
+    if (r.lagPlus !== undefined && r.lagPlus > 0 && this.timing !== null) {
+      this.goresLag += r.lagPlus;
+      this.timing.clock.fixedHold = this.goresLag;
+    }
+    this.sayClockStuck(gores.clockStuck, gores.clockLocked ? gores.clockOriginTick : -1, gores.clockStuckNotQuiet);
     if (gores.gaveUp && !this.goresGaveUpSaid) {
       this.goresGaveUpSaid = true;
       this.emit("event", this.styled(t("горес: маршрут не проходится, бот ждёт")));
@@ -5872,6 +6541,7 @@ export class DdnetBot {
     this.wasAlive = false;
     this.teamsState = null;
     this.team?.setTeams(null);
+    this.clockTeam?.setTeams(null);
     this.teamLeave = null;
     this.killFb.reset();
     this.fbAlive = false;
@@ -6153,6 +6823,7 @@ export class DdnetBot {
       if (end !== null) this.onDuelEndLine(end);
       this.onServerFinishLine(msg.message, typeof card === "string" ? [card] : [this.serverName()]);
       this.team?.hear(msg.message, this.teamNames());
+      this.clockTeam?.hear(msg.message, this.teamNames());
       this.teamLeave?.hear(msg.message, this.teamNames());
       const answer = this.autoChat.onChat({ from: "", text: msg.message, server: true, me: this.cfg.name, meSaid: this.serverName() });
       if (answer !== null) this.autoSay(answer, msg.message);
@@ -6462,6 +7133,13 @@ export class DdnetBot {
     this.ddraceRiskSaid = false;
     this.soloMateSaid = false;
     this.soloTeamSaid = false;
+
+    this.clockTeamSaid = null;
+    this.clockTeamHeldAt = -1;
+    this.clockHold = null;
+    this.clockTeam = null;
+    this.clockTeamMap = "";
+    this.pairPickSaid = null;
     this.goresTuneSaid = false;
     this.goresWaitNow = false;
     this.collisionReady = false;
@@ -6518,6 +7196,11 @@ export class DdnetBot {
     }
     this.world.setCollision(collision);
     this.collisionReady = true;
+
+    this.liveClock = null;
+    this.world.clockOn = false;
+    this.liveClockSaid = null;
+    this.liveClockLogAt = -1;
     const hadWb = this.wbDef;
     const found = wayblockWithReason(this.mapName(), collision);
     this.wbDef = found.def;
@@ -6842,6 +7525,7 @@ export class DdnetBot {
       this.world.noteHammerHits(this.hammerHits);
       this.hammerHits = [];
       this.world.updateFromSnapshot(snap, ownId, tick, client.rawSnapUnpacker?.deltas);
+      this.liveClockStep(snap);
       this.notePreInputs(ownId);
 
       this.refreshInputClock();
@@ -6926,6 +7610,7 @@ export class DdnetBot {
         this.gores?.respawned();
         this.duo?.respawned();
         this.team?.noteRespawn(this.world.tick);
+        this.clockTeam?.noteRespawn(this.world.tick);
         if (this.goresOn && this.timing !== null && this.timing.clock.fixedHold !== null) {
           this.goresLag = this.goresLeadNow();
           this.timing.clock.fixedHold = this.goresLag;
@@ -7481,7 +8166,7 @@ export class DdnetBot {
   private guard(self: TeeState, input: PlayerInput): PlayerInput {
     if (self.frozen || !self.alive || !this.collisionReady) return input;
     if (this.shieldSim === null || this.shieldSim.collision !== this.world.collision || this.shieldSim.noWeakHook !== this.world.noWeakHook) {
-      this.shieldSim = new SimWorld(this.world.collision, { svHit: true, respawnDelayTicks: 0, infiniteAmmo: true, noWeakHook: this.world.noWeakHook });
+      this.shieldSim = new SimWorld(this.world.collision, { svHit: true, respawnDelayTicks: 0, infiniteAmmo: true, noWeakHook: this.world.noWeakHook, liveClock: true });
     }
     const sim = this.shieldSim;
     try {
@@ -7642,7 +8327,7 @@ export class DdnetBot {
 
   private sealWorld(): SimWorld {
     if (this.sealSim === null || this.sealSim.collision !== this.world.collision || this.sealSim.noWeakHook !== this.world.noWeakHook) {
-      this.sealSim = new SimWorld(this.world.collision, { svHit: true, respawnDelayTicks: 0, infiniteAmmo: true, noWeakHook: this.world.noWeakHook });
+      this.sealSim = new SimWorld(this.world.collision, { svHit: true, respawnDelayTicks: 0, infiniteAmmo: true, noWeakHook: this.world.noWeakHook, liveClock: true });
     }
 
     this.sealSim.clockAt(this.world.tick);
@@ -9577,7 +10262,7 @@ export class DdnetBot {
 
   private pullWorld(): SimWorld {
     if (this.pullSim === null || this.pullSim.collision !== this.world.collision || this.pullSim.noWeakHook !== this.world.noWeakHook) {
-      this.pullSim = new SimWorld(this.world.collision, { svHit: true, respawnDelayTicks: 0, infiniteAmmo: true, noWeakHook: this.world.noWeakHook });
+      this.pullSim = new SimWorld(this.world.collision, { svHit: true, respawnDelayTicks: 0, infiniteAmmo: true, noWeakHook: this.world.noWeakHook, liveClock: true });
     }
 
     this.pullSim.clockAt(this.world.tick);
@@ -10597,7 +11282,7 @@ export class DdnetBot {
     if (target === undefined) return emptyInput();
 
     if (this.planSim === null || this.planSelfId !== ownId || this.planCollision !== this.world.collision || this.planSim.noWeakHook !== this.world.noWeakHook) {
-      this.planSim = new SimWorld(this.world.collision, { svHit: true, respawnDelayTicks: 0, infiniteAmmo: true, noWeakHook: this.world.noWeakHook });
+      this.planSim = new SimWorld(this.world.collision, { svHit: true, respawnDelayTicks: 0, infiniteAmmo: true, noWeakHook: this.world.noWeakHook, liveClock: true });
       this.planSim.addTee(ownId, self.pos);
       this.planOthersIn.clear();
       this.planTargetId = -1;

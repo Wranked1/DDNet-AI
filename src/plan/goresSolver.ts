@@ -1,25 +1,26 @@
 import { float32 } from "../core/float.ts";
 import { HOOK_FLYING, HOOK_GRABBED, HOOK_IDLE } from "../core/characterCore.ts";
 import type { CharacterCore } from "../core/characterCore.ts";
-import { emptyInput } from "../core/types.ts";
+import { WEAPON_GRENADE, WEAPON_LASER, WEAPON_SHOTGUN, emptyInput } from "../core/types.ts";
 import type { Collision } from "../core/collision.ts";
-import { clockworkOf } from "../core/clockwork.ts";
+import { clockDependent, clockworkFull, clockworkOf } from "../core/clockwork.ts";
 import { FLAT_ALIVE, FLAT_FREEZE_LEFT, FLAT_HOOK_STATE, FLAT_HOOK_X, FLAT_HOOK_Y, FLAT_JETPACK, FLAT_JUMPED, FLAT_POS_X, FLAT_POS_Y, FLAT_STRIDE, FLAT_VEL_X, FLAT_VEL_Y, FLAT_WEAPON, FLAT_WEAPON_GOT, SimWorld, flatStrideOf, gunCountOf, ninjaFlatOffsetOf } from "../core/world.ts";
 import type { Section } from "./goresCourse.ts";
 import { GRACE_TICKS, JITTER_COPIES, freezeOkFor, jitterHolds, judgeStates, loopsOnLoneExits } from "./goresJudge.ts";
-import { JOIN_POS_PX, JOIN_VEL_PX, PHYSICS_VERSION, SHOTS_VERSION, SOLUTION_VERSION, clockBaseMismatch, shotsRefusal, goresCourseHash, isPreNinjaRoute, joined, raceCourseHash, sectionsWithStates, solutionMismatch, stateGap, stitch } from "./goresMap.ts";
+import { JOIN_POS_PX, JOIN_VEL_PX, PHYSICS_VERSION, SHOTS_VERSION, SOLUTION_VERSION, clockBaseMismatch, clockOutMismatch, courseRecipe, shotsRefusal, goresCourseHash, isPreNinjaRoute, joined, raceCourseHash, sectionsWithStates, solutionMismatch, stateGap, stitch } from "./goresMap.ts";
 import type { CourseSource, MapSolution, SolvedSection, SolverEvent, SolverOpts, Stitched } from "./goresMap.ts";
 import { cutRoute, firstCrossing } from "./goresSolve.ts";
 import type { Solved } from "./goresSolve.ts";
 import { acceptProgram, solveSectionGen } from "./goresSolveGen.ts";
 import { LAUNCH_SPAN_TILES, anchoredAlong, anchorlessSpans, launchCut } from "./launch.ts";
 import { SWING_RUNUP_TILES, SWING_SPAN_TILES, swingCut, swingGen, swingSpans, throwAnchoredAlong } from "./swing.ts";
+import { WEAPON_NEAR_TILES } from "./raceCourse.ts";
 import { runupGen } from "./runup.ts";
 import type { RunupResult, RunupSeed } from "./runup.ts";
 import type { SolveGenOpts, SolveMany } from "./goresSolveGen.ts";
 import { SOUND_TICKS, continuationOf, exploreSectionGen, soundState } from "./soloExplore.ts";
 import type { ExploreSectionOpts, ExploredSection } from "./soloExplore.ts";
-import { ARM_FLAG, DEFAULT_SEARCH, FIRE_FLAG, MACRO_TICKS, MACRO_WAIT, NINJA_KEY_FIELDS, PathSearcher, decodeMacro, encodeMacro, macroInput, ninjaKeyInto, replayProgram, shotLiveMask } from "./pathfind.ts";
+import { ARM_FLAG, DEFAULT_SEARCH, FIRE_FLAG, MACRO_TICKS, MACRO_WAIT, NINJA_KEY_FIELDS, PathSearcher, decodeMacro, encodeMacro, laserTilesOf, macroInput, ninjaKeyInto, replayProgram, shotLiveMask, shotgunTilesOf, weaponTilesOf } from "./pathfind.ts";
 import type { PathGoal, PathSearchOpts, Route } from "./pathfind.ts";
 import type { SwingOpts } from "./swing.ts";
 
@@ -69,6 +70,8 @@ if (PERSONALITIES[MOMENTUM_LEVEL - 1].search !== MOMENTUM) throw new Error("gore
 export const EXPLORE_TICKS = 10_000_000;
 export const EXPLORE_STARTS = 3;
 export const EXPLORE_RANGE_BATCHES = 9;
+
+export const SHIELD_NEAR_TILES = WEAPON_NEAR_TILES;
 export const EXPLORE_LEVEL = CHEAP_LEVELS;
 
 export const EXPLORE_ENDS_PER_KEEP = 2;
@@ -112,6 +115,10 @@ type Frame = {
   sound?: boolean;
 
   lookedBack: boolean;
+
+  armedQuick?: boolean;
+
+  armedRunUp?: "due" | "done";
 
   chain: Chain | null;
   chainPending: boolean;
@@ -396,10 +403,12 @@ export class MapSolver {
     const sol: MapSolution = {
       version: SOLUTION_VERSION,
       physicsVersion: PHYSICS_VERSION,
-      ...(this.source.kind === "race" ? { kind: "race" as const, courseHash: raceCourseHash(this.source.course) } : { courseHash: goresCourseHash(this.source.course) }),
+      ...(this.source.kind === "race" ? { kind: "race" as const, courseHash: raceCourseHash(this.source.course), ...courseRecipe(this.source.course) } : { courseHash: goresCourseHash(this.source.course) }),
       key: "",
 
       ...(clock !== null ? { clockBase: clock.base } : {}),
+
+      ...(clockDependent(this.col) ? { clockOut: !clockworkFull } : {}),
       cutEvery: this.opts.cutEvery[0],
       sections: path.slice(),
       solvedPrefix: path.length,
@@ -437,6 +446,12 @@ export class MapSolver {
       return;
     }
 
+    const outWhy = clockOutMismatch(r, this.col, clockworkFull);
+    if (outWhy !== null) {
+      this.progress(0, 0, `stored route refused: ${outWhy}: starting over`);
+      return;
+    }
+
     const shotsWhy = shotsRefusal(r);
     if (shotsWhy !== null) {
       this.progress(0, 0, `stored route refused: ${shotsWhy}: starting over`);
@@ -455,6 +470,10 @@ export class MapSolver {
       }
       this.progress(0, 0, `${why}: ${kept.sections.length} of its ${r.sections.length} sections are this course's, to be resumed (then ${kept.why})`);
       r = { ...r, sections: kept.sections, solvedPrefix: kept.sections.length, complete: false, courseHash: raceCourseHash(this.source.course) };
+
+      delete r.recipe;
+      delete r.touch;
+      Object.assign(r, courseRecipe(this.source.course));
       prefixed = true;
     }
     const secs = r.sections;
@@ -507,7 +526,7 @@ export class MapSolver {
     this.best = own.slice();
     this.announced = own.slice();
 
-    if (this.weaponLevel && own.some((x) => firesIn(x))) this.weaponsOn = true;
+    if (this.weaponLevel && own.some((x) => this.latches(x))) this.weaponsOn = true;
     this.totalSections = Math.max(r.total, secs.length);
     this.progress(own.length, 0, `resumed with ${own.length} sections`);
   }
@@ -553,7 +572,7 @@ export class MapSolver {
           yield piece.sim;
         }
 
-        if (piece.made !== null && this.weaponLevel && firesIn(piece.made)) this.weaponsOn = true;
+        if (piece.made !== null && this.weaponLevel && this.latches(piece.made)) this.weaponsOn = true;
         if (piece.made !== null) {
           fr.cands = [piece.made];
           fr.next = 0;
@@ -616,7 +635,7 @@ export class MapSolver {
       }
 
       const before = k > 0 && k - 1 >= settledIn ? frames[k - 1] : null;
-      if (this.opts.handoff === true && fr.level === 0 && (fr.cands as SolvedSection[]).length === 0 && before !== null && this.handoffFor(before, sections[k - 1], sections[k])) {
+      if (this.opts.handoff === true && fr.level === 0 && fr.armedRunUp !== "done" && (fr.cands as SolvedSection[]).length === 0 && before !== null && this.handoffFor(before, sections[k - 1], sections[k])) {
         before.redone = true;
         this.progress(baseCount + k - 1, MOMENTUM_LEVEL, `section ${baseCount + k}: no way on from section ${baseCount + k - 1}'s end: searching section ${baseCount + k - 1} again with its look at the momentum personality`);
         this.attempts++;
@@ -717,7 +736,7 @@ export class MapSolver {
         exploredNothing = true;
       }
 
-      const doomed = !fr.quick && !fr.found && k - 1 >= settledIn && fr.level >= this.exploreLevel() && this.soundOn() && !this.weaponsAhead(fr) && !this.startSound(fr);
+      const doomed = !fr.quick && !fr.found && k - 1 >= settledIn && fr.level >= this.exploreLevel() && this.soundOn() && !this.weaponsAhead(fr, sections[k]) && !this.startSound(fr);
       if (doomed) this.progress(baseCount + k, fr.level, `section ${baseCount + k}: no program up to level ${fr.level} from a start the tee does not live on from: given up`);
       stalledSim += yield* this.rolledWork();
 
@@ -737,14 +756,22 @@ export class MapSolver {
         stalled += at.batches;
         if (at.at >= 0) {
 
-          if (doomed || fr.level + 1 >= this.levelCount()) this.dead.add(deadId(every, sections[k], fr.startKey));
+          if (doomed || fr.level + 1 >= this.levelsOf(fr)) this.dead.add(deadId(every, sections[k], fr.startKey));
           frames.length = at.at + 1;
           k = at.at;
           continue;
         }
       }
 
-      if (!fr.quick && !doomed && fr.level + 1 < this.levelCount()) {
+      if (!fr.quick && !doomed && fr.level + 1 < this.levelsOf(fr)) {
+
+        if (fr.armedRunUp === undefined && fr.level + 1 < this.plainLevels() && this.armedRunUpFor(fr, sections[k])) {
+          fr.armedRunUp = "due";
+          fr.cands = null;
+          fr.next = 0;
+          this.progress(baseCount + k, fr.level, `section ${baseCount + k}: searching again at the weapons level (the armed run-up)`);
+          continue;
+        }
         fr.level++;
         fr.cands = null;
         fr.next = 0;
@@ -831,19 +858,64 @@ export class MapSolver {
 
   private exploreDue(fr: Frame, every: number, sec: Section, canBack: boolean): boolean {
     if (this.opts.explore !== true || fr.explored || fr.quick || sec.tele === true) return false;
+
+    if (fr.armedQuick === true && fr.level < this.plainLevels()) return false;
     const id = rangeId(every, sec);
     if ((this.explores.get(`${id}|${fr.startKey}`) ?? 0) >= Math.max(0, Math.floor(this.opts.exploreStarts ?? EXPLORE_STARTS))) return false;
     if ((this.rangeBatches.get(id) ?? 0) >= Math.max(0, Math.floor(this.opts.exploreRangeBatches ?? EXPLORE_RANGE_BATCHES))) return false;
-    if (!fr.found && canBack && this.soundOn() && !this.weaponsAhead(fr) && !this.startSound(fr)) return false;
-    if (fr.level >= this.exploreLevel()) return true;
+    if (!fr.found && canBack && this.soundOn() && !this.weaponsAhead(fr, sec) && !this.startSound(fr)) return false;
+
+    if (fr.level >= Math.min(this.exploreLevel(), this.levelsOf(fr) - 1)) return true;
     if (!fr.found) return this.wallRanges.has(id);
 
     const cs = fr.cands ?? [];
     return this.soundOn() && cs.length > 0 && cs.every((c) => !this.endSound(c));
   }
 
-  private weaponsAhead(fr: Frame): boolean {
-    return this.weaponLevel && !this.weaponsOn && fr.level < this.plainLevels();
+  private weaponsAhead(fr: Frame, sec: Section): boolean {
+    if (fr.armedRunUp === "done" && !this.weaponsOn) return false;
+    if (!(this.weaponLevel && !this.weaponsOn && fr.level < this.plainLevels())) return false;
+    return this.opts.shieldArmed !== true || this.armedFor(fr.start, sec);
+  }
+
+  private armedFor(start: Float64Array, sec: Section): boolean {
+    const got = start[FLAT_WEAPON_GOT];
+    if (((got >> WEAPON_GRENADE) & 1) === 1 || start[FLAT_JETPACK] === 1) return true;
+    if (this.baseSearch.shotgun === true && ((got >> WEAPON_SHOTGUN) & 1) === 1) return true;
+    if (this.baseSearch.laser === true && ((got >> WEAPON_LASER) & 1) === 1) return true;
+    const near = (this.shieldNear ??= this.shieldNearOf());
+    for (let k = Math.max(0, sec.from); k <= sec.to && k < near.length; k++) if (near[k] === 1) return true;
+    return false;
+  }
+
+  private armedRunUpFor(fr: Frame, sec: Section): boolean {
+    if (this.opts.armedRunUp !== true || !this.weaponLevel || this.weaponsOn || this.source.kind !== "race") return false;
+    const line = this.source.course.cuts?.[0];
+    return line !== undefined && sec.to <= line && this.armedFor(fr.start, sec);
+  }
+
+  private latches(x: { to: number; codes: readonly number[] }): boolean {
+    if (!firesIn(x)) return false;
+    if (this.opts.armedRunUp !== true || this.source.kind !== "race") return true;
+    const line = this.source.course.cuts?.[0];
+    return line === undefined || x.to > line;
+  }
+
+  private shieldNear: Uint8Array | null = null;
+  private shieldNearOf(): Uint8Array {
+    const path = this.source.course.path;
+    const W = this.col.width;
+    const tiles = [...weaponTilesOf(this.col), ...(this.baseSearch.shotgun === true ? shotgunTilesOf(this.col) : []), ...(this.baseSearch.laser === true ? laserTilesOf(this.col) : [])];
+    const near = new Uint8Array(path.length);
+    if (tiles.length === 0) return near;
+    const mark = new Uint8Array(W * this.col.height);
+    for (const t of tiles) {
+      const tx = t % W;
+      const ty = Math.floor(t / W);
+      for (let y = Math.max(0, ty - SHIELD_NEAR_TILES); y <= Math.min(this.col.height - 1, ty + SHIELD_NEAR_TILES); y++) mark.fill(1, y * W + Math.max(0, tx - SHIELD_NEAR_TILES), y * W + Math.min(W - 1, tx + SHIELD_NEAR_TILES) + 1);
+    }
+    for (let k = 0; k < path.length; k++) near[k] = mark[path[k]];
+    return near;
   }
 
   private soundOn(): boolean {
@@ -937,7 +1009,7 @@ export class MapSolver {
     this.gate();
     yield jitterTicks;
 
-    if (this.weaponLevel && built.some((x) => firesIn(x))) this.weaponsOn = true;
+    if (this.weaponLevel && built.some((x) => this.latches(x))) this.weaponsOn = true;
     this.progress(position, fr.level, `section ${position} ${sec.from}-${sec.to} ${back !== null ? "look-back" : "explore"}: ${built.length} sections of ${result.note}`);
 
     return built;
@@ -1187,7 +1259,7 @@ export class MapSolver {
       built.push(made);
       jitterTicks += JITTER_COPIES * (made.ticks + GRACE_TICKS);
     }
-    if (this.weaponLevel && built.some((x) => firesIn(x))) this.weaponsOn = true;
+    if (this.weaponLevel && built.some((x) => this.latches(x))) this.weaponsOn = true;
     this.gate();
     yield replayTicks + jitterTicks;
     this.progress(position, frames[k].level, `section ${position} ${sections[k].from}-${sections[k].to} run-up: ${built.length} sections${at >= 0 ? ` from section ${baseCount + at}` : ""} (${res.note}${mismatch > 0 ? `; ${mismatch} hits did not replay into the gate` : ""})`);
@@ -1199,6 +1271,10 @@ export class MapSolver {
     fb.found = true;
     this.progress(baseCount + at, fb.level, `section ${baseCount + at}: the run-up goes through section ${baseCount + m}'s gate (${built.length} program${built.length === 1 ? "" : "s"}): going on from ${built.length === 1 ? "it" : "them"}`);
     return { at, batches: 1 };
+  }
+
+  private levelsOf(fr: Frame): number {
+    return fr.armedRunUp === "done" && !this.weaponsOn ? this.plainLevels() : this.levelCount();
   }
 
   private levelCount(): number {
@@ -1253,8 +1329,12 @@ export class MapSolver {
 
   private *solveFrame(fr: Frame, sections: readonly Section[], k: number, position: number): Generator<number, void, void> {
     this.attempts++;
-    const merged = this.opts.momentumFirst === true && fr.level === MOMENTUM_LEVEL - 1 && !this.isWeaponLevel(fr.level, false);
-    let found = yield* this.searchFrame(fr, sections, k, position, fr.level, merged, 0);
+
+    const armedRunUp = fr.armedRunUp === "due";
+    if (armedRunUp) fr.armedRunUp = "done";
+    const level = armedRunUp ? this.plainLevels() : fr.level;
+    const merged = !armedRunUp && this.opts.momentumFirst === true && fr.level === MOMENTUM_LEVEL - 1 && !this.isWeaponLevel(fr.level, false);
+    let found = yield* this.searchFrame(fr, sections, k, position, level, merged, 0);
     fr.jumpingLeft = false;
     if (merged) {
       if (found.built.length === 0) {
@@ -1268,7 +1348,14 @@ export class MapSolver {
 
     yield* this.rolledWork();
 
-    fr.quick = found.quick && found.built.length === 0 && fr.level === 0;
+    const quick = found.quick && found.built.length === 0 && fr.level === 0 && !armedRunUp;
+
+    const armed = quick && fr.level < this.plainLevels() && ((this.opts.quickArmed === true && this.weaponLevel && !this.weaponsOn && this.armedFor(fr.start, sections[k])) || this.armedRunUpFor(fr, sections[k]));
+    fr.quick = quick && !armed;
+    if (armed) {
+      fr.armedQuick = true;
+      fr.level = this.plainLevels() - 1;
+    }
 
     fr.outOfStates = fr.outOfStates && found.exhausted && found.built.length === 0;
   }
@@ -1291,7 +1378,7 @@ export class MapSolver {
     const lookahead = Math.max(minLook, lv.lookahead);
     const freezeOk = freezeOkFor(this.source.kind, level, this.col);
 
-    const gen = this.solveFn(this.col, this.source, sections, k, fr.start, { search: lv.search, lookahead, keep: lv.keep, fieldV: this.levelFieldV(fr, sections[k], level, momentum || plain), freezeOk, ...(this.loops > 0 ? { loops: this.loops } : {}), ...(this.launch > 0 && level === 0 && !momentum ? { launch: this.launch } : {}), ...(this.swing > 0 && level === 0 && !momentum ? { swing: this.swing, ...(this.opts.swingOpts !== undefined ? { swingOpts: this.opts.swingOpts } : {}) } : {}) });
+    const gen = this.solveFn(this.col, this.source, sections, k, fr.start, { search: lv.search, lookahead, keep: lv.keep, fieldV: this.levelFieldV(fr, sections[k], level, momentum || plain), freezeOk, ...(this.loops > 0 ? { loops: this.loops } : {}), ...(this.opts.lookProof === true ? { lookProof: true } : {}), ...(this.opts.exitProof === true ? { exitProof: true } : {}), ...(this.launch > 0 && level === 0 && !momentum ? { launch: this.launch } : {}), ...(this.swing > 0 && level === 0 && !momentum ? { swing: this.swing, ...(this.opts.swingOpts !== undefined ? { swingOpts: this.opts.swingOpts } : {}) } : {}) });
     let result: SolveMany;
     let sim = 0;
     for (;;) {
@@ -1316,7 +1403,7 @@ export class MapSolver {
     this.gate();
     sim += jitterTicks;
     yield jitterTicks;
-    if (this.isWeaponLevel(level, momentum || plain) && built.some((x) => firesIn(x))) this.weaponsOn = true;
+    if (this.isWeaponLevel(level, momentum || plain) && built.some((x) => this.latches(x))) this.weaponsOn = true;
     return { built, quick: result.quick, exhausted: result.exhausted === true, sim };
   }
 

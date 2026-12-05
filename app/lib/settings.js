@@ -12,7 +12,7 @@ const BRAINS = ["planner", "bold", "scripted"];
 
 const LIMITS = { name: LOGIC.LIMITS.name, clan: LOGIC.LIMITS.clan, skin: LOGIC.LIMITS.skin, password: 64, server: 255, proxy: 300 };
 
-const SWITCH_KEYS = ["dummy", "lowCpu", "strong", "timing", "preinput", "humanlike", "edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "gores", "ddrace", "soloRace", "lan", "announce", "telemetry"];
+const SWITCH_KEYS = ["dummy", "lowCpu", "strong", "timing", "preinput", "humanlike", "edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "soloTour", "soloStart", "liveClock", "gores", "ddrace", "soloRace", "lan", "announce", "telemetry"];
 
 const DEFAULTS = {
 
@@ -126,7 +126,7 @@ function validateSetup(input) {
 
   if (src.strong !== undefined) value.strong = (src.strong === true || src.strong === "on") && value.lowCpu !== "on" ? "on" : "off";
 
-  for (const k of ["timing", "preinput", "humanlike", "edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "ddrace", "soloRace", "lan", "announce", "telemetry"]) if (src[k] !== undefined) value[k] = src[k] === true || src[k] === "on" ? "on" : "off";
+  for (const k of ["timing", "preinput", "humanlike", "edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "soloTour", "soloStart", "liveClock", "ddrace", "soloRace", "lan", "announce", "telemetry"]) if (src[k] !== undefined) value[k] = src[k] === true || src[k] === "on" ? "on" : "off";
 
   if (src.gores !== undefined) value.goresMode = src.gores === true || src.gores === "on" ? "on" : "off";
   if (src.pathfind !== undefined) value.pathfind = ["on", "table", "off", "all"].includes(src.pathfind) ? src.pathfind : src.pathfind === true ? "on" : "off";
@@ -235,6 +235,10 @@ function publicSettings(settings) {
     hallRopeGate: s.hallRopeGate === true || (typeof s.hallRopeGate === "string" && ["on", "true", "yes", "1"].includes(s.hallRopeGate.trim().toLowerCase())),
     lagParity: s.lagParity === true || (typeof s.lagParity === "string" && ["on", "true", "yes", "1"].includes(s.lagParity.trim().toLowerCase())),
     inputClock: s.inputClock === true || (typeof s.inputClock === "string" && ["on", "true", "yes", "1"].includes(s.inputClock.trim().toLowerCase())),
+
+    soloTour: s.soloTour === true || (typeof s.soloTour === "string" && ["on", "true", "yes", "1"].includes(s.soloTour.trim().toLowerCase())),
+    soloStart: s.soloStart === true || (typeof s.soloStart === "string" && ["on", "true", "yes", "1"].includes(s.soloStart.trim().toLowerCase())),
+    liveClock: s.liveClock === true || (typeof s.liveClock === "string" && ["on", "true", "yes", "1"].includes(s.liveClock.trim().toLowerCase())),
 
     gores: !(s.goresMode === false || (typeof s.goresMode === "string" && ["off", "false", "no", "0"].includes(s.goresMode.trim().toLowerCase()))),
 

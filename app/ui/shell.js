@@ -2039,7 +2039,7 @@ $("#f-gores").addEventListener("click", () => {
   if (settings) void change({ gores: !settings.gores });
 });
 
-for (const key of ["edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "ddrace"]) {
+for (const key of ["edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "soloTour", "soloStart", "liveClock", "ddrace"]) {
   $(`#f-${key}`).addEventListener("click", () => {
     if (settings) void change({ [key]: !settings[key] });
   });
@@ -2150,7 +2150,7 @@ function updateSettingsFields() {
   setSwitch("f-announce", settings.announce === true);
   setSwitch("f-telemetry", settings.telemetry === true && !(telemetry !== null && telemetry.forced !== null));
   setSwitch("f-gores", settings.gores === true);
-  for (const key of ["edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "ddrace"]) setSwitch(`f-${key}`, settings[key] === true);
+  for (const key of ["edgeSkip", "keepSide", "hallRopeGate", "lagParity", "inputClock", "soloTour", "soloStart", "liveClock", "ddrace"]) setSwitch(`f-${key}`, settings[key] === true);
   setSwitch("f-soloRace", settings.soloRace === true);
   for (const b of document.querySelectorAll("#f-pfmode button")) b.classList.toggle("on", b.dataset.v === (settings.pathfind || "on"));
   for (const r of document.querySelectorAll("input[name=brain]")) r.checked = r.value === settings.brain;
